@@ -131,8 +131,8 @@ sequenceDiagram
     participant Receiver as "src/app/receiver.ts"
     participant Stream as "src/stream/streamEngine.ts"
 
-    Sender->>Receiver: STREAM_START {mode, render, present, audio, audioRender, dcAudio, frameKeepalive, unorderedVideo, overlay, hintMs, videoSyncDelayMs, requestId}
-    Receiver->>Sender: STATUS {phase: 'streaming', stream: {stage: 'starting'}} broadcast
+    Sender->>Receiver: STREAM_START {mode, render, present, audio, audioRender, dcAudio, frameKeepalive, unorderedVideo, overlay, captureStrategy, hintMs, videoSyncDelayMs, requestId}
+    Receiver->>Sender: STATUS {phase: 'streaming', stream: {stage: 'starting', overlayMode, captureStrategy}} broadcast
     Receiver->>Stream: start(sessionId, callbacks), start bound armed (12 s)
     Stream-->>Receiver: SDP offer + local ICE candidates
     Receiver->>Sender: STREAM_OFFER {sdp, sessionId, requestId}
@@ -141,7 +141,9 @@ sequenceDiagram
     Receiver->>Sender: STREAM_ACK {sessionId, requestId}
     Sender->>Receiver: STREAM_ICE {sessionId, candidate, ...}
     Stream-->>Receiver: onRendering (stage 'live': hides #screen, lifts the start bound, starts optional #streamOverlay HUD)
-    Receiver->>Sender: STATUS {stream: {stage: 'live'}} broadcast
+    Receiver->>Sender: STATUS {stream: {stage: 'live', overlayMode, captureStrategy}} broadcast
+    Sender->>Receiver: STREAM_OVERLAY {overlayMode: 'pinned' | 'off' | 'intro', requestId}
+    Receiver->>Sender: STREAM_ACK {sessionId, requestId} + STATUS broadcast with updated overlayMode
     Stream-->>Receiver: onHealth('stalled' | 'live') on a change of link health (stall bound 15 s)
     Receiver->>Sender: STATUS {stream: {stage: 'stalled' | 'live'}} broadcast
     Sender->>Receiver: STREAM_SYNC_DELAY {videoSyncDelayMs, requestId}
@@ -173,7 +175,7 @@ The frame path is everything that runs per video frame, per audio packet or per 
 
 These are enforced, not hoped for:
 
-- `src/stream/__tests__/framePath.laws.test.ts` pushes 600 frames through each session type, `webcodecs-dc` with both ways to present, with and without a sync delay, and with audio packets, and fails if a frame calls back into the receiver after the first one, or arms or clears a timer.
+- `src/stream/__tests__/framePath.laws.test.ts` pushes 600 frames through each session type (`webcodecs-dc` across `2d`, `webgl2`, `webgpu` and `mstg`, both presentation modes, with and without sync delay, `unorderedVideo`, multi-chunk frames, repeated `DESC` and audio packets, plus `webrtc-media` with and without `dcAudio`), and `src/app/__tests__/receiver.hotpath.test.ts` verifies the full `createReceiver` stack across 600 frames and mid-stream packet-loss `STREAM_KEYFRAME` recovery with zero `STATUS` broadcasts, zero DOM writes and zero receiver timers.
 - ESLint forbids `src/stream` from importing `src/domain/receiver*.ts`, and the architecture test checks that boundary and that the relays never dispatch.
 - `e2e/bundle.spec.ts` keeps the stream engine, the renderers and the HUD out of the cold-boot chunk.
 
@@ -255,9 +257,9 @@ src/
 │   ├── serialNumber.ts      # The distance between two u32 frame ids, across their wrap, and whether one was overtaken
 │   ├── dhwa.ts              # 24-byte DHWA audio packets, AAC AudioSpecificConfig and Opus TOC durations
 │   ├── dhpp.ts              # 32-byte DHPP clock packets, best-of-N clock sync and the lifetime pong count
-│   ├── rollingStats.ts      # Percentiles, rolling sample and FPS windows, roundOrNull
+│   ├── rollingStats.ts      # Percentiles, rolling sample and FPS rings, bounded in-flight decode ring, roundOrNull
 │   ├── monotonicTimestamp.ts # Strictly increasing microsecond timestamps from host milliseconds
-│   ├── bytes.ts             # Byte equality, zero-copy views and copies
+│   ├── bytes.ts             # Byte equality, zero-copy views, magic checks and little-endian header readers
 │   ├── opusHead.ts          # RFC 7845 OpusHead identification header builder for multichannel Opus WebCodecs
 │   ├── overlay.ts           # Pure on-screen stats HUD phase transitions, resolution labels and frozen view models
 │   ├── protocol.ts          # Namespace, table-driven own-property command validation, streaming, keyframe and status message types

@@ -433,6 +433,21 @@ interface AudioPreviousSteps {
 }
 
 /**
+ * Build a cumulative counter step record from nullable fields.
+ * @param total - Cumulative numerator.
+ * @param count - Cumulative denominator.
+ * @param rate - Last computed per-unit rate.
+ * @returns CumulativeRateStep.
+ */
+function makeStep(
+    total: number | null,
+    count: number | null,
+    rate: number | null
+): CumulativeRateStep {
+    return { count, rate, total };
+}
+
+/**
  * Unpack the previous audio cursor into its three counter steps. Both jitter
  * buffer counters share the emitted-count denominator.
  * @param prevAudio - Previous audio cursor, or null.
@@ -450,21 +465,21 @@ function previousAudioSteps(
     }
 
     return {
-        jb: {
-            count: prevAudio.jbEmitted,
-            rate: prevAudio.lastAudioJbDelayMs,
-            total: prevAudio.jbDelay
-        },
-        jbMin: {
-            count: prevAudio.jbEmitted,
-            rate: prevAudio.lastAudioJbMinDelayMs,
-            total: prevAudio.jbMinDelay
-        },
-        playout: {
-            count: prevAudio.playoutSamples,
-            rate: prevAudio.lastAudioPlayoutDelayMs,
-            total: prevAudio.playoutDelay
-        }
+        jb: makeStep(
+            prevAudio.jbDelay,
+            prevAudio.jbEmitted,
+            prevAudio.lastAudioJbDelayMs
+        ),
+        jbMin: makeStep(
+            prevAudio.jbMinDelay,
+            prevAudio.jbEmitted,
+            prevAudio.lastAudioJbMinDelayMs
+        ),
+        playout: makeStep(
+            prevAudio.playoutDelay,
+            prevAudio.playoutSamples,
+            prevAudio.lastAudioPlayoutDelayMs
+        )
     };
 }
 
@@ -541,21 +556,17 @@ function previousVideoSteps(prev: WebRtcStatsCursor | null): VideoSteps {
     }
 
     return {
-        decode: {
-            count: prev.framesDecoded,
-            rate: prev.lastDecodeMs,
-            total: prev.totalDecode
-        },
-        jb: {
-            count: prev.jbEmitted,
-            rate: prev.lastJbDelayMs,
-            total: prev.jbDelay
-        },
-        proc: {
-            count: prev.framesDecoded,
-            rate: prev.lastProcessingDelayMs,
-            total: prev.totalProc
-        }
+        decode: makeStep(
+            prev.totalDecode,
+            prev.framesDecoded,
+            prev.lastDecodeMs
+        ),
+        jb: makeStep(prev.jbDelay, prev.jbEmitted, prev.lastJbDelayMs),
+        proc: makeStep(
+            prev.totalProc,
+            prev.framesDecoded,
+            prev.lastProcessingDelayMs
+        )
     };
 }
 
@@ -623,19 +634,21 @@ export function extractWebRtcStats(
         stats,
         readString(inboundVideo, 'codecId')
     );
-    const audio = extractAudio(inboundAudio, mediaPlayout, prev?.audio ?? null);
+    const { cursor: audioCursor, ...audioDelays } = extractAudio(
+        inboundAudio,
+        mediaPlayout,
+        prev?.audio ?? null
+    );
     const rttSec = readNumber(activePair, 'currentRoundTripTime');
 
     return Object.freeze({
+        ...audioDelays,
         audioConcealedSamples: readNumber(inboundAudio, 'concealedSamples'),
-        audioJbDelayMs: audio.audioJbDelayMs,
-        audioJbMinDelayMs: audio.audioJbMinDelayMs,
         audioPacketsLost: readNumber(inboundAudio, 'packetsLost'),
         audioPacketsReceived: readNumber(inboundAudio, 'packetsReceived'),
-        audioPlayoutDelayMs: audio.audioPlayoutDelayMs,
         codec: readString(codecReport, 'mimeType'),
         cursor: Object.freeze({
-            audio: audio.cursor,
+            audio: audioCursor,
             framesDecoded: steps.decode.count,
             jbDelay: steps.jb.total,
             jbEmitted: steps.jb.count,
@@ -728,21 +741,17 @@ export function parseMetaChannelMessage(
     return null;
 }
 
-interface MetaFrameEntry {
-    readonly drawMs: number;
-    readonly rtpTs: number | null;
-}
-
 /**
  * Create an O(1) bounded circular ring of recent sender frame draw timestamps
  * for matching requestVideoFrameCallback frames by 90 kHz RTP timestamp or
- * latest fallback without per-frame array shifting.
+ * latest fallback without per-frame allocations or array shifting.
  * @param capacity - Maximum entries retained (default 256).
  * @returns Frozen MetaFrameTable.
  */
 export function createMetaFrameTable(capacity = 256): MetaFrameTable {
     const limit = Math.max(1, Math.floor(capacity));
-    const entries = new Array<MetaFrameEntry | undefined>(limit);
+    const drawTimes = new Float64Array(limit);
+    const rtpTimestamps = new Float64Array(limit);
     let count = 0;
     let write = 0;
 
@@ -760,30 +769,27 @@ export function createMetaFrameTable(capacity = 256): MetaFrameTable {
 
                 for (let step = 0; step < steps; step += 1) {
                     const index = (latestIndex - step + limit) % limit;
-                    const entry = expectDefined(entries[index], 'meta entry');
 
-                    if (entry.rtpTs === target) {
-                        return entry.drawMs;
+                    if (rtpTimestamps[index] === target) {
+                        return expectDefined(drawTimes[index], 'drawMs');
                     }
                 }
             }
 
-            const latest = expectDefined(
-                entries[latestIndex],
-                'latest meta entry'
-            );
-
-            return latest.rtpTs === null ? latest.drawMs : null;
+            return Number.isNaN(rtpTimestamps[latestIndex])
+                ? expectDefined(drawTimes[latestIndex], 'drawMs')
+                : null;
         },
         record: (drawMs: number, rtpTs: number | null): void => {
             if (!Number.isFinite(drawMs)) {
                 return;
             }
 
-            const normalizedRtp =
-                rtpTs !== null && Number.isFinite(rtpTs) ? rtpTs >>> 0 : null;
-
-            entries[write] = { drawMs, rtpTs: normalizedRtp };
+            drawTimes[write] = drawMs;
+            rtpTimestamps[write] =
+                rtpTs !== null && Number.isFinite(rtpTs)
+                    ? rtpTs >>> 0
+                    : Number.NaN;
             write = (write + 1) % limit;
 
             if (count < limit) {
@@ -791,7 +797,6 @@ export function createMetaFrameTable(capacity = 256): MetaFrameTable {
             }
         },
         reset: (): void => {
-            entries.fill(undefined);
             count = 0;
             write = 0;
         }

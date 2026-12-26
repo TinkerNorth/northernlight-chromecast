@@ -8,16 +8,18 @@ import { mapPeerState } from './guards';
 import type { StreamMetricsSnapshot } from './types';
 import type { WebRtcSessionCore } from './webrtcSessionCore';
 
+type ExtractedRtcFields = Omit<ExtractedWebRtcStats, 'cursor'>;
+
 /**
  * Combine extracted RTC stats, DataChannel audio telemetry and rVFC/rAF
  * rolling windows into the WebRTC Media metrics record.
  * @param core - WebRTC session core.
- * @param extracted - Stats extracted from the latest getStats() report.
+ * @param extracted - Stats fields extracted from the latest getStats() report.
  * @returns WebRTC Media metrics.
  */
 function buildWebRtcMediaMetrics(
     core: WebRtcSessionCore,
-    extracted: ExtractedWebRtcStats
+    extracted: ExtractedRtcFields
 ): WebRtcMediaMetrics {
     const audioMetrics = readWebCodecsAudioMetrics(
         core.state.audioPipeline,
@@ -28,40 +30,17 @@ function buildWebRtcMediaMetrics(
     const rvfcFps = core.rvfcFpsWindow.fps(core.scope.performance.now());
 
     return {
-        audioArrivalE2eP50Ms: audioMetrics.audioArrivalE2eP50Ms,
-        audioChannels: audioMetrics.audioChannels,
-        audioCodec: audioMetrics.audioCodec,
-        audioConcealedSamples: extracted.audioConcealedSamples,
-        audioDecodeP50Ms: audioMetrics.audioDecodeP50Ms,
-        audioError: audioMetrics.audioError,
-        audioFramesDecoded: audioMetrics.audioFramesDecoded,
-        audioFramesDropped: audioMetrics.audioFramesDropped,
-        audioJbDelayMs: extracted.audioJbDelayMs,
-        audioJbMinDelayMs: extracted.audioJbMinDelayMs,
-        audioOutputLatencyMs: audioMetrics.audioOutputLatencyMs,
-        audioPacketsLost: extracted.audioPacketsLost,
-        audioPacketsReceived: extracted.audioPacketsReceived,
-        audioPlayoutDelayMs: extracted.audioPlayoutDelayMs,
-        audioRender: audioMetrics.audioRender,
+        ...audioMetrics,
+        ...extracted,
         channelsRefused: core.state.channelsRefused,
-        codec: extracted.codec,
-        decodeMs: extracted.decodeMs,
         e2eMinMs: e2eSummary.min,
         e2eP50Ms: e2eSummary.p50,
         e2eP95Ms: e2eSummary.p95,
-        fps: extracted.fps,
-        frameHeight: extracted.frameHeight,
-        framesDecoded: extracted.framesDecoded,
-        framesDropped: extracted.framesDropped,
-        framesReceived: extracted.framesReceived,
-        frameWidth: extracted.frameWidth,
-        jbDelayMs: extracted.jbDelayMs,
         playbackDropped: playback?.droppedVideoFrames ?? null,
         playbackTotal: playback?.totalVideoFrames ?? null,
         presE2eP50Ms: core.presE2eWindow.percentiles().p50,
-        processingDelayMs: extracted.processingDelayMs,
         rafFps: core.rafTracker.fps(),
-        rttMs: core.clockSync.summary().rttMinMs ?? extracted.rttMs,
+        rttMs: core.clockSync.rttMinMs() ?? extracted.rttMs,
         rvfcFps,
         rxInternalMs: core.rxInternalWindow.percentiles().p50
     };
@@ -88,13 +67,13 @@ export async function collectWebRtcMediaMetrics(
     }
 
     const stats = await pc.getStats();
-    const extracted = extractWebRtcStats(
+    const { cursor, ...extracted } = extractWebRtcStats(
         stats,
         state.prevStats,
         core.scope.performance.now()
     );
 
-    state.prevStats = extracted.cursor;
+    state.prevStats = cursor;
 
     return Object.freeze({
         metrics: Object.freeze(buildWebRtcMediaMetrics(core, extracted)),

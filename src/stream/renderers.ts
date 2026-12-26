@@ -3,10 +3,12 @@ import type {
     WebGpuAdapterInfo
 } from '../domain/protocol';
 import {
+    closeMstgWriter,
     isCanvas2dContext,
     isGpuLike,
     isMediaStreamCtor,
     isMstgCtor,
+    isMstgWriterSaturated,
     isWebGl2Context,
     isWebGpuContext,
     readRenderAttachmentUsage,
@@ -19,7 +21,6 @@ import type {
     StreamFrameRenderer,
     StreamGpuDeviceLike,
     StreamGpuLike,
-    StreamMstgWriterLike,
     StreamScope,
     StreamStagePort,
     StreamVideoFrameLike,
@@ -28,54 +29,17 @@ import type {
     VideoPlaybackQualityLike
 } from './types';
 
-const MAX_VIDEO_MSTG_IN_FLIGHT_WRITES = 2;
-
 const WEBGL2_VERT = `#version 300 es
-out vec2 vUv;
-void main() {
-  vec2 pos[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-  vec2 p = pos[gl_VertexID];
-  vUv = vec2((p.x + 1.0) * 0.5, 1.0 - (p.y + 1.0) * 0.5);
-  gl_Position = vec4(p, 0.0, 1.0);
-}`;
+out vec2 vUv;void main(){vec2 a[3]=vec2[3](vec2(-1.,-1.),vec2(3.,-1.),vec2(-1.,3.));vec2 p=a[gl_VertexID];vUv=vec2((p.x+1.)*.5,1.-(p.y+1.)*.5);gl_Position=vec4(p,0.,1.);}`;
 
 const WEBGL2_FRAG = `#version 300 es
-precision mediump float;
-in vec2 vUv;
-uniform sampler2D uTex;
-out vec4 fragColor;
-void main() {
-  fragColor = texture(uTex, vUv);
-}`;
+precision mediump float;in vec2 vUv;uniform sampler2D uTex;out vec4 fragColor;void main(){fragColor=texture(uTex,vUv);}`;
 
-const WEBGPU_SHADER = `
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vsMain(@builtin(vertex_index) idx: u32) -> VsOut {
-  var positions = array<vec2<f32>, 3>(
-    vec2<f32>(-1.0, -1.0),
-    vec2<f32>(3.0, -1.0),
-    vec2<f32>(-1.0, 3.0)
-  );
-  let p = positions[idx];
-  var out: VsOut;
-  out.pos = vec4<f32>(p, 0.0, 1.0);
-  out.uv = vec2<f32>((p.x + 1.0) * 0.5, 1.0 - (p.y + 1.0) * 0.5);
-  return out;
-}
-
-@group(0) @binding(0) var uSampler: sampler;
-@group(0) @binding(1) var uExtTex: texture_external;
-
-@fragment
-fn fsMain(in: VsOut) -> @location(0) vec4<f32> {
-  return textureSampleBaseClampToEdge(uExtTex, uSampler, in.uv);
-}
-`;
+const WEBGPU_SHADER =
+    'struct V{@builtin(position) p:vec4<f32>,@location(0) u:vec2<f32>};' +
+    '@vertex fn vsMain(@builtin(vertex_index) i:u32)->V{var a=array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0),vec2<f32>(3.0,-1.0),vec2<f32>(-1.0,3.0));let p=a[i];return V(vec4<f32>(p,0.0,1.0),vec2<f32>((p.x+1.0)*0.5,1.0-(p.y+1.0)*0.5));}' +
+    '@group(0) @binding(0) var s:sampler;@group(0) @binding(1) var t:texture_external;' +
+    '@fragment fn fsMain(v:V)->@location(0) vec4<f32>{return textureSampleBaseClampToEdge(t,s,v.u);}';
 
 const WEBGPU_CLEAR_COLOR = Object.freeze({ a: 1, b: 0, g: 0, r: 0 });
 
@@ -336,6 +300,43 @@ function createWebGl2Renderer(canvas: StreamCanvasHandle): StreamFrameRenderer {
 }
 
 /**
+ * Build the fullscreen-triangle WebGPU pipeline and linear sampler for a
+ * canvas format.
+ * @param device - WebGPU device.
+ * @param format - Preferred canvas texture format.
+ * @returns Pipeline, bind group layout and linear sampler.
+ */
+function createWebGpuPipeline(
+    device: StreamGpuDeviceLike,
+    format: string
+): {
+    readonly bindGroupLayout: unknown;
+    readonly pipeline: ReturnType<StreamGpuDeviceLike['createRenderPipeline']>;
+    readonly sampler: unknown;
+} {
+    const shaderModule = device.createShaderModule({ code: WEBGPU_SHADER });
+    const pipeline = device.createRenderPipeline({
+        fragment: {
+            entryPoint: 'fsMain',
+            module: shaderModule,
+            targets: [{ format }]
+        },
+        layout: 'auto',
+        primitive: { topology: 'triangle-list' },
+        vertex: { entryPoint: 'vsMain', module: shaderModule }
+    });
+
+    return {
+        bindGroupLayout: pipeline.getBindGroupLayout(0),
+        pipeline,
+        sampler: device.createSampler({
+            magFilter: 'linear',
+            minFilter: 'linear'
+        })
+    };
+}
+
+/**
  * Build the WebGPU renderer on a mounted canvas.
  * @param gpu - The browser's WebGPU entry point.
  * @param usage - Texture usage of the canvas.
@@ -358,31 +359,38 @@ function buildWebGpuRenderer(
     }
 
     const format = gpu.getPreferredCanvasFormat();
-    const canvasConfig = {
-        alphaMode: 'opaque',
-        device,
-        format,
-        usage
-    };
+    const canvasConfig = { alphaMode: 'opaque', device, format, usage };
 
     rawContext.configure(canvasConfig);
 
-    const shaderModule = device.createShaderModule({ code: WEBGPU_SHADER });
-    const pipeline = device.createRenderPipeline({
-        fragment: {
-            entryPoint: 'fsMain',
-            module: shaderModule,
-            targets: [{ format }]
-        },
-        layout: 'auto',
-        primitive: { topology: 'triangle-list' },
-        vertex: { entryPoint: 'vsMain', module: shaderModule }
-    });
-    const bindGroupLayout = pipeline.getBindGroupLayout(0);
-    const sampler = device.createSampler({
-        magFilter: 'linear',
-        minFilter: 'linear'
-    });
+    const { bindGroupLayout, pipeline, sampler } = createWebGpuPipeline(
+        device,
+        format
+    );
+    const extTexDesc: { source: StreamVideoFrameLike | null } = {
+        source: null
+    };
+    const extTexEntry: { readonly binding: 1; resource: unknown } = {
+        binding: 1,
+        resource: null
+    };
+    const bindGroupDesc = {
+        entries: [{ binding: 0, resource: sampler }, extTexEntry],
+        layout: bindGroupLayout
+    };
+    const colorAttachment: {
+        readonly clearValue: typeof WEBGPU_CLEAR_COLOR;
+        readonly loadOp: 'clear';
+        readonly storeOp: 'store';
+        view: unknown;
+    } = {
+        clearValue: WEBGPU_CLEAR_COLOR,
+        loadOp: 'clear',
+        storeOp: 'store',
+        view: null
+    };
+    const renderPassDesc = { colorAttachments: [colorAttachment] };
+    const commandBuffers: [unknown] = [null];
     let drawn = 0;
     let isLost = false;
     let lastHeight = 0;
@@ -418,31 +426,28 @@ function buildWebGpuRenderer(
                 rawContext.configure(canvasConfig);
             }
 
-            const extTex = device.importExternalTexture({ source: frame });
-            const bindGroup = device.createBindGroup({
-                entries: [
-                    { binding: 0, resource: sampler },
-                    { binding: 1, resource: extTex }
-                ],
-                layout: bindGroupLayout
-            });
-            const encoder = device.createCommandEncoder();
-            const pass = encoder.beginRenderPass({
-                colorAttachments: [
-                    {
-                        clearValue: WEBGPU_CLEAR_COLOR,
-                        loadOp: 'clear',
-                        storeOp: 'store',
-                        view: rawContext.getCurrentTexture().createView()
-                    }
-                ]
-            });
+            extTexDesc.source = frame;
+            extTexEntry.resource = device.importExternalTexture(extTexDesc);
+            extTexDesc.source = null;
 
+            const bindGroup = device.createBindGroup(bindGroupDesc);
+
+            extTexEntry.resource = null;
+
+            const encoder = device.createCommandEncoder();
+
+            colorAttachment.view = rawContext.getCurrentTexture().createView();
+
+            const pass = encoder.beginRenderPass(renderPassDesc);
+
+            colorAttachment.view = null;
             pass.setPipeline(pipeline);
             pass.setBindGroup(0, bindGroup);
             pass.draw(3);
             pass.end();
-            device.queue.submit([encoder.finish()]);
+            commandBuffers[0] = encoder.finish();
+            device.queue.submit(commandBuffers);
+            commandBuffers[0] = null;
 
             // A lost device takes every call and draws nothing.
             if (!isLost) {
@@ -492,19 +497,6 @@ async function createWebGpuRenderer(
     } catch (error) {
         device.destroy();
         throw error;
-    }
-}
-
-/**
- * Close an MSTG writer cleanly, swallowing close races during teardown.
- * @param writer - MediaStreamTrackGenerator writable stream writer.
- */
-async function closeMstgWriter(writer: StreamMstgWriterLike): Promise<void> {
-    try {
-        await writer.close();
-    } catch {
-        // close() rejects once the generator stream has errored or been
-        // stopped; the generator is stopped right after, so nothing leaks.
     }
 }
 
@@ -614,14 +606,7 @@ function createMstgRenderer(
                 return;
             }
 
-            const desiredSize = writer.desiredSize;
-
-            if (
-                inFlightWrites >= MAX_VIDEO_MSTG_IN_FLIGHT_WRITES ||
-                (typeof desiredSize === 'number' &&
-                    Number.isFinite(desiredSize) &&
-                    desiredSize <= 0)
-            ) {
+            if (isMstgWriterSaturated(writer, inFlightWrites)) {
                 dropped += 1;
 
                 return;

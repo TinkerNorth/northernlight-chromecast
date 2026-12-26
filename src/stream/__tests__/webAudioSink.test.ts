@@ -149,4 +149,90 @@ describe('createWebAudioSink', () => {
 
         expect(ctx?.closeCalls()).toBe(1);
     });
+
+    test('guards suspended AudioContext.resume() in flight across 200 packets and pools AudioBuffers with a shared onended handler', async () => {
+        const env = createFakeStreamEnv({
+            audioContextDeferResume: true,
+            audioContextInitialState: 'suspended'
+        });
+        const sink = createWebAudioSink(env.scope);
+        const ctx = env.audioContexts[0];
+
+        ctx?.setCurrentTime(0);
+
+        for (let idx = 0; idx < 200; idx += 1) {
+            ctx?.setCurrentTime(idx * 0.02);
+            sink.play(
+                createFakeAudioData(idx * 20_000, {
+                    numberOfChannels: 2,
+                    numberOfFrames: 960,
+                    sampleRate: 48_000
+                })
+            );
+            ctx?.sources[ctx.sources.length - 1]?.emitEnded();
+        }
+
+        // Only a single resume() call may be in flight while autoplay-suspended.
+        expect(ctx?.resumeCalls()).toBe(1);
+        // Steady-state buffer pool reuses one single AudioBuffer across all 200 packets.
+        expect(ctx?.createdBuffers).toHaveLength(1);
+        // Shared named onended callback is cleared on end and identical across active sources.
+        expect(ctx?.sources[0]?.onended()).toBeNull();
+
+        ctx?.resolveResume();
+        await flush();
+
+        // Once running, further plays do not call resume() again.
+        sink.play(
+            createFakeAudioData(5_000_000, {
+                numberOfChannels: 2,
+                numberOfFrames: 960,
+                sampleRate: 48_000
+            })
+        );
+        sink.play(
+            createFakeAudioData(5_020_000, {
+                numberOfChannels: 2,
+                numberOfFrames: 960,
+                sampleRate: 48_000
+            })
+        );
+
+        const lastTwo = ctx?.sources.slice(-2) ?? [];
+
+        expect(lastTwo[0]?.onended()).toBe(lastTwo[1]?.onended());
+        expect(typeof lastTwo[0]?.onended()).toBe('function');
+        expect(ctx?.resumeCalls()).toBe(1);
+        expect(ctx?.createdBuffers).toHaveLength(2);
+
+        // Switching format clears the pool and ignores stale old-format buffers ending later.
+        const oldSource = lastTwo[0];
+
+        ctx?.setCurrentTime(10);
+        sink.play(
+            createFakeAudioData(6_000_000, {
+                numberOfChannels: 6,
+                numberOfFrames: 480,
+                sampleRate: 48_000
+            })
+        );
+        expect(ctx?.createdBuffers).toHaveLength(3);
+        oldSource?.emitEnded();
+
+        sink.play(
+            createFakeAudioData(6_010_000, {
+                numberOfChannels: 6,
+                numberOfFrames: 480,
+                sampleRate: 48_000
+            })
+        );
+        expect(ctx?.createdBuffers).toHaveLength(4);
+
+        // Ending a source after destroy never recycles into the pool.
+        const activeSource = ctx?.sources[ctx.sources.length - 1];
+
+        sink.destroy();
+        activeSource?.emitEnded();
+        expect(ctx?.closeCalls()).toBe(1);
+    });
 });

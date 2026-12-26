@@ -18,6 +18,7 @@ Send `STREAM_START` with `mode` `webcodecs-dc`. A field left out has its default
 | `present`          | `immediate` | When a picture is drawn: `immediate` as soon as it is decoded, `raf` with the next refresh of the screen                    |
 | `videoSyncDelayMs` | `0`         | Shows each picture this many milliseconds after its `hostDrawMs`, for sound that takes longer                               |
 | `overlay`          | `off`       | Shows figures over the picture: `intro` for a few seconds, `pinned` all the time                                            |
+| `captureStrategy`  | `null`      | Optional sender capture mode (`virtual` or `mirror`) surfaced in `STATUS` and the HUD                                       |
 | `dcAudio`          | `false`     | Nothing: it belongs to `webrtc-media`                                                                                       |
 | `hintMs`           | `null`      | Nothing: it belongs to `webrtc-media`                                                                                       |
 

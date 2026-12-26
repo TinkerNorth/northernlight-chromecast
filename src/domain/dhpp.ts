@@ -1,5 +1,11 @@
+import {
+    asByteView,
+    hasHeaderMagic,
+    readFloat64Le,
+    readUint32Le,
+    readUint8
+} from './bytes';
 import { expectDefined } from './report';
-import { asByteView } from './bytes';
 import { computePercentiles, roundOrNull } from './rollingStats';
 
 export const DHPP_MAGIC_0 = 0x44;
@@ -50,6 +56,7 @@ export interface ClockSyncTracker {
         clientT1Ms: number
     ) => ClockSample | null;
     readonly reset: () => void;
+    readonly rttMinMs: () => number | null;
     readonly summary: () => ClockSyncSummary;
     readonly totalSamples: () => number;
 }
@@ -65,11 +72,13 @@ export function encodeClockPacket(
     const out = new Uint8Array(DHPP_PACKET_BYTES);
     const view = new DataView(out.buffer, out.byteOffset, DHPP_PACKET_BYTES);
 
-    view.setUint8(0, DHPP_MAGIC_0);
-    view.setUint8(1, DHPP_MAGIC_1);
-    view.setUint8(2, DHPP_MAGIC_2);
-    view.setUint8(3, DHPP_MAGIC_3);
-    view.setUint8(4, packet.kind & 0xff);
+    out.set([
+        DHPP_MAGIC_0,
+        DHPP_MAGIC_1,
+        DHPP_MAGIC_2,
+        DHPP_MAGIC_3,
+        packet.kind
+    ]);
     view.setUint32(8, packet.seq >>> 0, true);
     view.setFloat64(16, packet.clientT0Ms, true);
     view.setFloat64(24, packet.hostNowMs, true);
@@ -87,34 +96,28 @@ export function decodeClockPacket(
 ): DhppClockPacket | null {
     const bytes = asByteView(input);
 
-    if (bytes.byteLength < DHPP_PACKET_BYTES) {
-        return null;
-    }
-
-    const view = new DataView(
-        bytes.buffer,
-        bytes.byteOffset,
-        DHPP_PACKET_BYTES
-    );
-
     if (
-        view.getUint8(0) !== DHPP_MAGIC_0 ||
-        view.getUint8(1) !== DHPP_MAGIC_1 ||
-        view.getUint8(2) !== DHPP_MAGIC_2 ||
-        view.getUint8(3) !== DHPP_MAGIC_3
+        !hasHeaderMagic(
+            bytes,
+            DHPP_PACKET_BYTES,
+            DHPP_MAGIC_0,
+            DHPP_MAGIC_1,
+            DHPP_MAGIC_2,
+            DHPP_MAGIC_3
+        )
     ) {
         return null;
     }
 
-    const kindByte = view.getUint8(4);
+    const kindByte = readUint8(bytes, 4);
 
     if (kindByte !== DHPP_KIND_PING && kindByte !== DHPP_KIND_PONG) {
         return null;
     }
 
-    const seq = view.getUint32(8, true);
-    const clientT0Ms = view.getFloat64(16, true);
-    const hostNowMs = view.getFloat64(24, true);
+    const seq = readUint32Le(bytes, 8);
+    const clientT0Ms = readFloat64Le(bytes, 16);
+    const hostNowMs = readFloat64Le(bytes, 24);
 
     if (!Number.isFinite(clientT0Ms) || !Number.isFinite(hostNowMs)) {
         return null;
@@ -163,6 +166,9 @@ export function createClockSync(windowSize = 16): ClockSyncTracker {
 
         cachedBest = best;
     };
+
+    const rttMinMs = (): number | null =>
+        cachedBest === null ? null : roundOrNull(cachedBest.rttMs, 3);
 
     return Object.freeze({
         bestSample: (): ClockSample | null => cachedBest,
@@ -216,6 +222,7 @@ export function createClockSync(windowSize = 16): ClockSyncTracker {
             cachedBest = null;
             cursor = 0;
         },
+        rttMinMs,
         summary: (): ClockSyncSummary => {
             const best = cachedBest;
             const rttStats = computePercentiles(
@@ -224,7 +231,7 @@ export function createClockSync(windowSize = 16): ClockSyncTracker {
 
             return Object.freeze({
                 offsetMs: best === null ? null : roundOrNull(best.offsetMs, 3),
-                rttMinMs: best === null ? null : roundOrNull(best.rttMs, 3),
+                rttMinMs: rttMinMs(),
                 rttP50Ms: rttStats.p50,
                 rttP95Ms: rttStats.p95,
                 samples: samples.length

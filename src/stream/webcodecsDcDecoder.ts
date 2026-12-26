@@ -1,26 +1,31 @@
+import { DHWC_FLAG, type DhwcFrame } from '../domain/dhwc';
 import {
     createKeyframeRequestGate,
     createFrameReassembler
 } from '../domain/dhwcReassembly';
 import { createMonotonicTimestampAnchor } from '../domain/monotonicTimestamp';
-import { createFpsWindow, createSampleWindow } from '../domain/rollingStats';
+import {
+    createFpsWindow,
+    createInFlightDecodeRing,
+    createSampleWindow
+} from '../domain/rollingStats';
 import { expectDefined } from '../domain/report';
 import { createRafTracker } from './peerControl';
 import { breakChain } from './webcodecsDcChain';
 import {
     closeDecoderSafely,
     createDcState,
+    forgiveDecoder,
     FRAME_WANTED_MS,
+    recordDecodeTiming,
     type DcContext,
     type DcDecoderEvents,
-    type DcDeps,
-    type DcState,
-    type DcVideoChunk,
-    type InFlightDecodeMeta
+    type DcDeps
 } from './webcodecsDcContext';
 import {
-    clearDelayedFrames,
     closePendingRaf,
+    createDelayedFrameRing,
+    presentFrame,
     scheduleDecodedFrame
 } from './webcodecsDcPresent';
 import type {
@@ -30,7 +35,6 @@ import type {
     StreamVideoFrameLike
 } from './types';
 
-const DECODER_HEALTHY_AFTER_MS = 10_000;
 const FRAME_TIMESTAMP_STEP_US = 16_667;
 const KEYFRAME_MIN_INTERVAL_MS = 250;
 const MAX_DECODER_RECOVERIES = 5;
@@ -62,44 +66,6 @@ function spawnDecoder(
 }
 
 /**
- * Feed decode and arrival end-to-end latency windows for a decoded frame.
- * @param ctx - Session context.
- * @param meta - In-flight decode metadata.
- * @param decodeDoneMs - Client time the decoder emitted the frame.
- */
-function recordDecodeLatency(
-    ctx: DcContext,
-    meta: InFlightDecodeMeta,
-    decodeDoneMs: number
-): void {
-    ctx.decodeWindow.push(decodeDoneMs - meta.decodeStartMs);
-
-    const expectedClientDrawMs = ctx.clockSync.hostToClientMs(meta.hostDrawMs);
-
-    if (expectedClientDrawMs !== null) {
-        ctx.arrivalE2eWindow.push(meta.arrivalMs - expectedClientDrawMs);
-    }
-}
-
-/**
- * Forget the decoder's past errors once it has worked for a while: only one
- * that fails again before that keeps failing.
- * @param state - Mutable session state.
- * @param nowMs - Client time the decoder emitted a frame.
- */
-function forgiveDecoder(state: DcState, nowMs: number): void {
-    if (state.decoderRecoveries === 0) {
-        return;
-    }
-
-    state.decoderHealthySinceMs ??= nowMs;
-
-    if (nowMs - state.decoderHealthySinceMs >= DECODER_HEALTHY_AFTER_MS) {
-        state.decoderRecoveries = 0;
-    }
-}
-
-/**
  * VideoDecoder output sink: close stale output, update telemetry and route the
  * frame to the sync delay FIFO or presentation.
  * @param ctx - Session context.
@@ -112,9 +78,7 @@ function handleDecoderOutput(
     frame: StreamVideoFrameLike
 ): void {
     const decodeDoneMs = ctx.scope.performance.now();
-    const meta = ctx.inFlightDecode.get(frame.timestamp);
-
-    ctx.inFlightDecode.delete(frame.timestamp);
+    const meta = ctx.inFlightDecode.take(frame.timestamp, false);
 
     if (ctx.state.stopped || ctx.state.decoder !== instance) {
         frame.close();
@@ -132,11 +96,14 @@ function handleDecoderOutput(
     ctx.state.configFailures = 0;
     forgiveDecoder(ctx.state, decodeDoneMs);
 
-    if (meta !== undefined) {
-        recordDecodeLatency(ctx, meta, decodeDoneMs);
+    let hostDrawMs = Number.NaN;
+
+    if (meta !== null) {
+        hostDrawMs = meta.hostMs;
+        recordDecodeTiming(ctx, meta, decodeDoneMs);
     }
 
-    scheduleDecodedFrame(ctx, frame, meta, decodeDoneMs);
+    scheduleDecodedFrame(ctx, frame, hostDrawMs, decodeDoneMs);
 }
 
 /**
@@ -148,11 +115,14 @@ function handleDecoderOutput(
  */
 export function resetVideoPipeline(ctx: DcContext): void {
     ctx.inFlightDecode.clear();
+    ctx.state.framesDropped += ctx.pendingDuringConfig.length;
+    ctx.pendingDuringConfig.length = 0;
+    ctx.state.waitingSinceMs = null;
     ctx.state.configuringCodec = null;
     ctx.state.configGeneration += 1;
     ctx.state.decoderConfiguredCodec = 0;
     ctx.videoTimestampAnchor.reset();
-    clearDelayedFrames(ctx);
+    ctx.delayedFrames.clear();
     closePendingRaf(ctx.state);
 }
 
@@ -221,9 +191,11 @@ export function createDcContext(deps: DcDeps): DcContext {
         decodeFpsWindow: createFpsWindow(),
         decoderEvents,
         decodeWindow: createSampleWindow(METRIC_WINDOW_SIZE),
-        delayedFrames: [],
+        delayedFrames: createDelayedFrameRing((frame, hostDrawMs) => {
+            presentFrame(ctx, frame, hostDrawMs);
+        }),
         drawWindow: createSampleWindow(METRIC_WINDOW_SIZE),
-        inFlightDecode: new Map<number, InFlightDecodeMeta>(),
+        inFlightDecode: createInFlightDecodeRing(MAX_IN_FLIGHT_DECODE),
         intervals: [],
         keyframeGate: createKeyframeRequestGate(KEYFRAME_MIN_INTERVAL_MS),
         pendingDuringConfig: [],
@@ -241,34 +213,6 @@ export function createDcContext(deps: DcDeps): DcContext {
     };
 
     return ctx;
-}
-
-/**
- * Remember decode start metadata for a submitted chunk, evicting the oldest
- * entry beyond MAX_IN_FLIGHT_DECODE.
- * @param ctx - Session context.
- * @param timestampUs - Chunk timestamp used as the lookup key.
- * @param chunk - Submitted chunk.
- */
-function trackInFlight(
-    ctx: DcContext,
-    timestampUs: number,
-    chunk: DcVideoChunk
-): void {
-    ctx.inFlightDecode.set(timestampUs, {
-        arrivalMs: chunk.arrivalMs,
-        decodeStartMs: ctx.scope.performance.now(),
-        hostDrawMs: chunk.hostDrawMs
-    });
-
-    if (ctx.inFlightDecode.size > MAX_IN_FLIGHT_DECODE) {
-        const oldest = expectDefined(
-            ctx.inFlightDecode.keys().next().value,
-            'oldest decode key'
-        );
-
-        ctx.inFlightDecode.delete(oldest);
-    }
 }
 
 /**
@@ -295,13 +239,18 @@ function emptyDecoder(ctx: DcContext): void {
 /**
  * Give a frame to the configured decoder. One it refuses breaks the chain.
  * @param ctx - Session context.
- * @param chunk - Complete frame to decode.
+ * @param frame - Complete frame to decode.
+ * @param arrivalMs - Client time the last chunk arrived.
  * @returns True when the decoder took it.
  */
-export function decodeChunk(ctx: DcContext, chunk: DcVideoChunk): boolean {
+export function decodeChunk(
+    ctx: DcContext,
+    frame: DhwcFrame,
+    arrivalMs: number
+): boolean {
     const { state } = ctx;
     const timestampUs = ctx.videoTimestampAnchor.next(
-        chunk.hostDrawMs,
+        frame.hostDrawMs,
         FRAME_TIMESTAMP_STEP_US
     );
 
@@ -311,24 +260,29 @@ export function decodeChunk(ctx: DcContext, chunk: DcVideoChunk): boolean {
             emptyDecoder(ctx);
         }
 
-        trackInFlight(ctx, timestampUs, chunk);
+        ctx.inFlightDecode.push(
+            timestampUs,
+            arrivalMs,
+            ctx.scope.performance.now(),
+            frame.hostDrawMs
+        );
         state.decoder.decode(
             new ctx.EncodedVideoChunkCtor({
-                data: chunk.payload,
+                data: frame.payload,
                 timestamp: timestampUs,
-                type: chunk.isKey ? 'key' : 'delta'
+                type: (frame.flags & DHWC_FLAG.KEY) !== 0 ? 'key' : 'delta'
             })
         );
         state.qMax = Math.max(state.qMax, state.decoder.decodeQueueSize);
 
         return true;
     } catch {
-        ctx.inFlightDecode.delete(timestampUs);
+        ctx.inFlightDecode.take(timestampUs, false);
         state.framesDropped += 1;
         breakChain(
             ctx,
             'decoder-error',
-            chunk.frameId,
+            frame.frameId,
             ctx.scope.performance.now()
         );
 

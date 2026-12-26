@@ -17,6 +17,7 @@ const COMMAND_TYPES: readonly string[] = [
     'STOP',
     'STREAM_ANSWER',
     'STREAM_ICE',
+    'STREAM_OVERLAY',
     'STREAM_START',
     'STREAM_STATS',
     'STREAM_STOP',
@@ -27,10 +28,14 @@ const TEMPLATES: readonly Readonly<Record<string, unknown>>[] = [
     { requestId: 'r-1', type: 'PING' },
     { requestId: 'r-2', type: 'PROBE' },
     { type: 'STOP' },
+    { reason: 'appExited', type: 'STOP' },
+    { reason: 'closed', type: 'STOP' },
     { reason: 'failed', type: 'STOP' },
+    { reason: 'stopped', type: 'STOP' },
     {
         audio: true,
         audioRender: 'webaudio',
+        captureStrategy: 'virtual',
         dcAudio: true,
         frameKeepalive: true,
         hintMs: 20,
@@ -59,6 +64,8 @@ const TEMPLATES: readonly Readonly<Record<string, unknown>>[] = [
     },
     { requestId: 'm-1', type: 'STREAM_STATS' },
     { requestId: 'x-1', type: 'STREAM_STOP' },
+    { overlay: 'pinned', requestId: 'o-1', type: 'STREAM_OVERLAY' },
+    { overlayMode: 'off', requestId: 'o-2', type: 'STREAM_OVERLAY' },
     { requestId: 'd-1', type: 'STREAM_SYNC_DELAY', videoSyncDelayMs: 120 }
 ];
 

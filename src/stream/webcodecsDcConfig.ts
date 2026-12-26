@@ -8,7 +8,7 @@ import {
 } from '../domain/dhwc';
 import { isOvertaken } from '../domain/serialNumber';
 import { breakChain, followsChain, mendChain } from './webcodecsDcChain';
-import type { DcContext, DcVideoChunk } from './webcodecsDcContext';
+import type { DcContext } from './webcodecsDcContext';
 import { decodeChunk, resetVideoPipeline } from './webcodecsDcDecoder';
 import type { StreamVideoDecoderConfigLike } from './types';
 
@@ -143,17 +143,19 @@ async function ensureDecoderConfigured(
  * @param ctx - Session context.
  * @param spec - DHWC codec.
  * @param key - The keyframe.
+ * @param arrivalMs - Client time the keyframe arrived.
  */
 async function configureAndDrain(
     ctx: DcContext,
     spec: DhwcCodecSpec,
-    key: DcVideoChunk
+    key: DhwcFrame,
+    arrivalMs: number
 ): Promise<void> {
     const { pendingDuringConfig, state } = ctx;
     const generation = state.configGeneration;
 
     state.configuringCodec = spec.id;
-    pendingDuringConfig.push(key);
+    pendingDuringConfig.push({ arrivalMs, frame: key });
 
     const outcome = await ensureDecoderConfigured(ctx, spec, generation);
 
@@ -173,7 +175,9 @@ async function configureAndDrain(
         // What waited until here did not wait for a decoder that lags.
         state.waitingSinceMs = null;
 
-        const refused = queued.findIndex((chunk) => !decodeChunk(ctx, chunk));
+        const refused = queued.findIndex(
+            (item) => !decodeChunk(ctx, item.frame, item.arrivalMs)
+        );
 
         state.framesDropped += refused === -1 ? 0 : queued.length - refused - 1;
     } else if (state.configFailures === MAX_CONFIG_FAILURES) {
@@ -203,16 +207,15 @@ function applyDescription(
     isReady: boolean
 ): void {
     const { state } = ctx;
-    const nextDescription = new Uint8Array(frame.payload);
 
     if (
         (isReady || state.configuringCodec === frame.codec) &&
-        bytesEqual(state.decoderDescription, nextDescription)
+        bytesEqual(state.decoderDescription, frame.payload)
     ) {
         return;
     }
 
-    state.decoderDescription = nextDescription;
+    state.decoderDescription = new Uint8Array(frame.payload);
     resetVideoPipeline(ctx);
 
     if (state.decoder.state === 'configured') {
@@ -228,22 +231,24 @@ function applyDescription(
  * Take a keyframe: it replaces whatever waits for the decoder, and starts a
  * configuration when none for its codec is done or under way.
  * @param ctx - Session context.
- * @param chunk - Complete keyframe.
+ * @param frame - Complete keyframe.
+ * @param arrivalMs - Client time the keyframe arrived.
  * @param spec - DHWC codec, or null for the one the decoder is configured for.
  */
 function acceptKeyframe(
     ctx: DcContext,
-    chunk: DcVideoChunk,
+    frame: DhwcFrame,
+    arrivalMs: number,
     spec: DhwcCodecSpec | null
 ): void {
     const { pendingDuringConfig, state } = ctx;
 
-    mendChain(ctx, chunk.frameId);
+    mendChain(ctx, frame.frameId);
     state.framesDropped += pendingDuringConfig.length;
     pendingDuringConfig.length = 0;
 
     if (state.configuringCodec === spec?.id) {
-        pendingDuringConfig.push(chunk);
+        pendingDuringConfig.push({ arrivalMs, frame });
 
         return;
     }
@@ -253,9 +258,9 @@ function acceptKeyframe(
     state.configuringCodec = null;
 
     if (spec === null) {
-        decodeChunk(ctx, chunk);
+        decodeChunk(ctx, frame, arrivalMs);
     } else {
-        void configureAndDrain(ctx, spec, chunk);
+        void configureAndDrain(ctx, spec, frame, arrivalMs);
     }
 }
 
@@ -284,19 +289,21 @@ function lags(ctx: DcContext, waiting: number, nowMs: number): boolean {
  * decoder is configured. One that is too much for either breaks the chain.
  * Only a decoder that lags is the sender's business: a slow configuration ends.
  * @param ctx - Session context.
- * @param chunk - Complete delta.
+ * @param frame - Complete delta.
+ * @param arrivalMs - Client time the delta arrived.
  * @param spec - DHWC codec, or null for the one the decoder is configured for.
  * @param isTooMuch - Whether more waits already than a burst explains.
  */
 function acceptDelta(
     ctx: DcContext,
-    chunk: DcVideoChunk,
+    frame: DhwcFrame,
+    arrivalMs: number,
     spec: DhwcCodecSpec | null,
     isTooMuch: boolean
 ): void {
     const { pendingDuringConfig, state } = ctx;
 
-    if (!followsChain(ctx, chunk.frameId, chunk.arrivalMs)) {
+    if (!followsChain(ctx, frame.frameId, arrivalMs)) {
         return;
     }
 
@@ -306,19 +313,19 @@ function acceptDelta(
         breakChain(
             ctx,
             spec === null ? 'decoder-backlog' : 'missing-keyframe',
-            chunk.frameId,
-            chunk.arrivalMs
+            frame.frameId,
+            arrivalMs
         );
 
         return;
     }
 
-    state.lastFrameId = chunk.frameId;
+    state.lastFrameId = frame.frameId;
 
     if (spec === null) {
-        decodeChunk(ctx, chunk);
+        decodeChunk(ctx, frame, arrivalMs);
     } else {
-        pendingDuringConfig.push(chunk);
+        pendingDuringConfig.push({ arrivalMs, frame });
     }
 }
 
@@ -363,16 +370,6 @@ export function onCompleteFrame(
         return;
     }
 
-    const isKey = (frame.flags & DHWC_FLAG.KEY) !== 0;
-
-    const chunk: DcVideoChunk = {
-        arrivalMs,
-        frameId: frame.frameId,
-        hostDrawMs: frame.hostDrawMs,
-        isKey,
-        payload: frame.payload
-    };
-
     const isTooMuch = lags(
         ctx,
         isReady
@@ -381,9 +378,9 @@ export function onCompleteFrame(
         arrivalMs
     );
 
-    if (isKey) {
-        acceptKeyframe(ctx, chunk, spec);
+    if ((frame.flags & DHWC_FLAG.KEY) !== 0) {
+        acceptKeyframe(ctx, frame, arrivalMs, spec);
     } else {
-        acceptDelta(ctx, chunk, spec, isTooMuch);
+        acceptDelta(ctx, frame, arrivalMs, spec, isTooMuch);
     }
 }

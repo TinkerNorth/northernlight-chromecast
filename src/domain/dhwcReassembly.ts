@@ -1,5 +1,4 @@
 import { expectDefined } from './report';
-import { copyBytes } from './bytes';
 import { DHWC_FLAG, type DhwcChunkMessage, type DhwcFrame } from './dhwc';
 import { isOvertaken, serialDistance } from './serialNumber';
 
@@ -273,7 +272,7 @@ function findOrCreateEntry(
 }
 
 /**
- * Store a copy of a chunk's payload unless that chunk index already arrived.
+ * Store a chunk's payload view unless that chunk index already arrived.
  * @param entry - Pending frame entry.
  * @param message - Decoded chunk message.
  */
@@ -282,11 +281,11 @@ function storeChunk(entry: PendingFrameEntry, message: DhwcChunkMessage): void {
         return;
     }
 
-    const copy = copyBytes(message.payload);
+    const { payload } = message;
 
-    entry.chunks[message.chunkIdx] = copy;
+    entry.chunks[message.chunkIdx] = payload;
     entry.receivedChunks += 1;
-    entry.totalBytes += copy.byteLength;
+    entry.totalBytes += payload.byteLength;
 }
 
 /**
@@ -381,7 +380,7 @@ function pushChunk(
             flags: message.flags,
             frameId: message.frameId,
             hostDrawMs: message.hostDrawMs,
-            payload: copyBytes(message.payload)
+            payload: message.payload
         });
     } else {
         entry = findOrCreateEntry(state, key, message, isReliable);

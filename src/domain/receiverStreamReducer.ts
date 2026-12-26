@@ -4,6 +4,8 @@ import type {
     StreamFailureReason,
     StreamHealth,
     StreamIceCommand,
+    StreamOverlayCommand,
+    StreamOverlayMode,
     StreamStartCommand,
     StreamSyncDelayCommand
 } from './protocol';
@@ -186,6 +188,7 @@ export function reduceStreamStart(
         withState(probe.state, {
             generation,
             session: Object.freeze({
+                captureStrategy: command.captureStrategy,
                 generation,
                 mode: command.mode,
                 overlay: command.overlay,
@@ -294,6 +297,75 @@ export function reduceStreamSyncDelay(
 }
 
 /**
+ * Build a StartOverlay effect for a session with an active overlay mode.
+ * @param session - Active stream session.
+ * @param mode - Active HUD mode.
+ * @returns StartOverlay effect.
+ */
+function startOverlayEffect(
+    session: StreamSessionState,
+    mode: Exclude<StreamOverlayMode, 'off'>
+): ReceiverEffect {
+    return {
+        captureStrategy: session.captureStrategy,
+        generation: session.generation,
+        mode,
+        type: 'StartOverlay'
+    };
+}
+
+/**
+ * Handle STREAM_OVERLAY for the active session: update the session's overlay
+ * mode live without interrupting the stream, starting or stopping the HUD when
+ * the stream has already rendered, and answer with STREAM_ACK.
+ * @param state - Current state.
+ * @param senderId - Requesting sender id.
+ * @param command - STREAM_OVERLAY command.
+ * @returns Reduction.
+ */
+export function reduceStreamOverlay(
+    state: ReceiverState,
+    senderId: string,
+    command: StreamOverlayCommand
+): Reduction {
+    const { overlay, requestId } = command;
+    const session = requireSession(state, senderId, requestId, null);
+
+    if ('effects' in session) {
+        return session;
+    }
+
+    const ack: ReceiverEffect = {
+        message: {
+            requestId,
+            sessionId: session.sessionId,
+            type: 'STREAM_ACK'
+        },
+        senderId,
+        type: 'Send'
+    };
+
+    if (session.overlay === overlay) {
+        return reduction(state, [ack]);
+    }
+
+    const nextState = withState(state, {
+        session: Object.freeze({ ...session, overlay })
+    });
+
+    if (session.stage === 'starting') {
+        return reduction(nextState, [ack]);
+    }
+
+    const hudEffect: ReceiverEffect =
+        overlay === 'off'
+            ? { type: 'StopOverlay' }
+            : startOverlayEffect(session, overlay);
+
+    return reduction(nextState, [hudEffect, ack]);
+}
+
+/**
  * Return the session a generation-stamped stream event belongs to.
  * @param state - Current state.
  * @param generation - Generation the event was stamped with.
@@ -374,11 +446,7 @@ export function reduceStreamRendering(
     const effects: ReceiverEffect[] = [clearTimer('start')];
 
     if (session.overlay !== 'off') {
-        effects.push({
-            generation,
-            mode: session.overlay,
-            type: 'StartOverlay'
-        });
+        effects.push(startOverlayEffect(session, session.overlay));
     }
 
     return reduction(withStage(state, session, 'live'), effects);

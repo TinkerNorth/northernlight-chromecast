@@ -115,6 +115,24 @@ async function startStream(
 }
 
 /**
+ * Build an engine-error ERROR message from a thrown error.
+ * @param error - Thrown error value.
+ * @param requestId - Correlation id of the command.
+ * @returns ERROR message.
+ */
+function engineError(
+    error: unknown,
+    requestId: string | null
+): OutgoingMessage {
+    return {
+        code: 'engine-error',
+        message: describeError(error),
+        requestId,
+        type: 'ERROR'
+    };
+}
+
+/**
  * Run an engine call for the active session and answer it: with the given
  * acknowledgement, or with an ERROR when the engine refused. Nothing is sent
  * once the session's generation has been retired.
@@ -142,12 +160,7 @@ async function answerEngineCall(
     try {
         await call();
     } catch (error) {
-        reply = {
-            code: 'engine-error',
-            message: describeError(error),
-            requestId: effect.requestId,
-            type: 'ERROR'
-        };
+        reply = engineError(error, effect.requestId);
     }
 
     if (reply !== null && isCurrentGeneration(rt, effect.generation)) {
@@ -194,12 +207,7 @@ async function replyMetrics(
             type: 'STREAM_METRICS'
         };
     } catch (error) {
-        reply = {
-            code: 'engine-error',
-            message: describeError(error),
-            requestId,
-            type: 'ERROR'
-        };
+        reply = engineError(error, requestId);
     }
 
     if (rt.state.lifecycle !== 'stopped') {
@@ -222,12 +230,7 @@ function setSyncDelay(
         rt.streamEngine.setSyncDelay(effect.videoSyncDelayMs);
         send(rt, senderId, streamAck(requestId, sessionId));
     } catch (error) {
-        send(rt, senderId, {
-            code: 'engine-error',
-            message: describeError(error),
-            requestId,
-            type: 'ERROR'
-        });
+        send(rt, senderId, engineError(error, requestId));
     }
 }
 
@@ -272,8 +275,10 @@ export function executeStreamEffect(
             setSyncDelay(rt, effect);
             break;
         case 'StartOverlay':
-            rt.hud.start(effect.mode, () =>
-                isCurrentGeneration(rt, effect.generation)
+            rt.hud.start(
+                effect.mode,
+                () => isCurrentGeneration(rt, effect.generation),
+                effect.captureStrategy
             );
             break;
         case 'StartStream':

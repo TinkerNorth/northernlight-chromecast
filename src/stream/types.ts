@@ -475,13 +475,16 @@ export type StreamAudioMstgCtor = new (options: {
 export interface StreamAudioBufferLike {
     readonly duration: number;
     readonly getChannelData: (channel: number) => Float32Array;
+    readonly length: number;
+    readonly numberOfChannels: number;
+    readonly sampleRate: number;
 }
 
 export interface StreamAudioBufferSourceNodeLike {
     buffer: StreamAudioBufferLike | null;
     readonly connect: (destination: unknown) => void;
     readonly disconnect: () => void;
-    onended: (() => void) | null;
+    onended: ((this: StreamAudioBufferSourceNodeLike) => void) | null;
     readonly start: (when?: number) => void;
     readonly stop: () => void;
 }

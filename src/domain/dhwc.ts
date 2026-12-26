@@ -1,4 +1,10 @@
-import { asByteView } from './bytes';
+import {
+    asByteView,
+    hasHeaderMagic,
+    readFloat64Le,
+    readUint32Le,
+    readUint8
+} from './bytes';
 
 export const DHWC_MAGIC_0 = 0x44;
 
@@ -40,60 +46,58 @@ export interface DhwcCodecSpec {
     readonly name: string;
 }
 
+/**
+ * Construct a frozen DHWC codec map entry.
+ * @param id - Wire codec id.
+ * @param name - Canonical codec name.
+ * @param codec - Default WebCodecs codec string.
+ * @param family - Codec family.
+ * @param format - Bitstream format, or null when unframed.
+ * @returns Map key-value tuple.
+ */
+function codecEntry(
+    id: number,
+    name: string,
+    codec: string,
+    family: DhwcCodecFamily,
+    format: DhwcCodecFormat
+): readonly [number, DhwcCodecSpec] {
+    return [id, Object.freeze({ codec, family, format, id, name })];
+}
+
 const CODEC_TABLE: ReadonlyMap<number, DhwcCodecSpec> = new Map<
     number,
     DhwcCodecSpec
 >([
-    [
+    codecEntry(
         DHWC_CODEC_ID.H264_ANNEXB,
-        Object.freeze({
-            codec: 'avc1.64002a',
-            family: 'avc',
-            format: 'annexb',
-            id: DHWC_CODEC_ID.H264_ANNEXB,
-            name: 'h264_annexb'
-        })
-    ],
-    [
+        'h264_annexb',
+        'avc1.64002a',
+        'avc',
+        'annexb'
+    ),
+    codecEntry(
         DHWC_CODEC_ID.H264_AVCC,
-        Object.freeze({
-            codec: 'avc1.64002a',
-            family: 'avc',
-            format: 'avc',
-            id: DHWC_CODEC_ID.H264_AVCC,
-            name: 'h264_avcc'
-        })
-    ],
-    [
-        DHWC_CODEC_ID.VP9,
-        Object.freeze({
-            codec: 'vp09.00.41.08',
-            family: 'vp9',
-            format: null,
-            id: DHWC_CODEC_ID.VP9,
-            name: 'vp9'
-        })
-    ],
-    [
+        'h264_avcc',
+        'avc1.64002a',
+        'avc',
+        'avc'
+    ),
+    codecEntry(DHWC_CODEC_ID.VP9, 'vp9', 'vp09.00.41.08', 'vp9', null),
+    codecEntry(
         DHWC_CODEC_ID.HEVC_ANNEXB,
-        Object.freeze({
-            codec: 'hvc1.1.6.L120.90',
-            family: 'hevc',
-            format: 'annexb',
-            id: DHWC_CODEC_ID.HEVC_ANNEXB,
-            name: 'hevc_annexb'
-        })
-    ],
-    [
+        'hevc_annexb',
+        'hvc1.1.6.L120.90',
+        'hevc',
+        'annexb'
+    ),
+    codecEntry(
         DHWC_CODEC_ID.HEVC_AVCC,
-        Object.freeze({
-            codec: 'hvc1.1.6.L120.90',
-            family: 'hevc',
-            format: 'hevc',
-            id: DHWC_CODEC_ID.HEVC_AVCC,
-            name: 'hevc_avcc'
-        })
-    ]
+        'hevc_avcc',
+        'hvc1.1.6.L120.90',
+        'hevc',
+        'hevc'
+    )
 ]);
 
 const CODEC_FALLBACKS: Record<DhwcCodecFamily, readonly string[]> =
@@ -280,14 +284,16 @@ export function encodeDhwcChunk(
     const out = new Uint8Array(DHWC_HEADER_BYTES + payloadLen);
     const view = new DataView(out.buffer, out.byteOffset, DHWC_HEADER_BYTES);
 
-    view.setUint8(0, DHWC_MAGIC_0);
-    view.setUint8(1, DHWC_MAGIC_1);
-    view.setUint8(2, DHWC_MAGIC_2);
-    view.setUint8(3, DHWC_MAGIC_3);
-    view.setUint8(4, header.codec & 0xff);
-    view.setUint8(5, header.flags & 0xff);
-    view.setUint8(6, header.chunkIdx & 0xff);
-    view.setUint8(7, header.chunkCount & 0xff);
+    out.set([
+        DHWC_MAGIC_0,
+        DHWC_MAGIC_1,
+        DHWC_MAGIC_2,
+        DHWC_MAGIC_3,
+        header.codec,
+        header.flags,
+        header.chunkIdx,
+        header.chunkCount
+    ]);
     view.setUint32(8, header.frameId >>> 0, true);
     view.setUint32(12, payloadLen >>> 0, true);
     view.setFloat64(16, header.hostDrawMs, true);
@@ -306,32 +312,26 @@ export function decodeDhwcChunk(
 ): DhwcChunkMessage | null {
     const bytes = asByteView(input);
 
-    if (bytes.byteLength < DHWC_HEADER_BYTES) {
-        return null;
-    }
-
-    const view = new DataView(
-        bytes.buffer,
-        bytes.byteOffset,
-        DHWC_HEADER_BYTES
-    );
-
     if (
-        view.getUint8(0) !== DHWC_MAGIC_0 ||
-        view.getUint8(1) !== DHWC_MAGIC_1 ||
-        view.getUint8(2) !== DHWC_MAGIC_2 ||
-        view.getUint8(3) !== DHWC_MAGIC_3
+        !hasHeaderMagic(
+            bytes,
+            DHWC_HEADER_BYTES,
+            DHWC_MAGIC_0,
+            DHWC_MAGIC_1,
+            DHWC_MAGIC_2,
+            DHWC_MAGIC_3
+        )
     ) {
         return null;
     }
 
-    const codec = view.getUint8(4);
-    const flags = view.getUint8(5);
-    const chunkIdx = view.getUint8(6);
-    const chunkCount = view.getUint8(7);
-    const frameId = view.getUint32(8, true);
-    const payloadLen = view.getUint32(12, true);
-    const hostDrawMs = view.getFloat64(16, true);
+    const codec = readUint8(bytes, 4);
+    const flags = readUint8(bytes, 5);
+    const chunkIdx = readUint8(bytes, 6);
+    const chunkCount = readUint8(bytes, 7);
+    const frameId = readUint32Le(bytes, 8);
+    const payloadLen = readUint32Le(bytes, 12);
+    const hostDrawMs = readFloat64Le(bytes, 16);
 
     if (
         chunkCount === 0 ||

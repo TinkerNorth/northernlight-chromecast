@@ -871,4 +871,83 @@ describe('createWebCodecsAudioPipeline', () => {
         expect(spawnEnv.encodedAudioChunks).toEqual([]);
         flakyPipeline.destroy();
     });
+
+    test('evicts oldest inFlightDecode audio timestamps past 120 and avoids reconfiguring on synthesized-to-explicit DESC match', async () => {
+        const env = createFakeStreamEnv();
+        const pipeline = createWebCodecsAudioPipeline(
+            'webaudio',
+            env.scope,
+            createFakeStage().port,
+            createClockSync()
+        );
+
+        // First raw AAC stereo packet synthesizes [0x11, 0x90] AudioSpecificConfig.
+        pipeline.pushPacket(
+            makePacket({
+                channels: 2,
+                codec: DHWA_CODEC_ID.AAC,
+                flags: DHWA_FLAG.KEY,
+                frameId: 1,
+                hostCaptureMs: 5000,
+                payload: new Uint8Array([0x21, 0x01]),
+                sampleRate: 48_000
+            }),
+            1000
+        );
+        await flush();
+
+        const decoder = env.audioDecoders[0];
+
+        expect(decoder?.configs).toHaveLength(1);
+
+        // Explicit byte-identical DESC does not trigger reconfiguration.
+        pipeline.pushPacket(
+            makePacket({
+                channels: 2,
+                codec: DHWA_CODEC_ID.AAC,
+                flags: DHWA_FLAG.DESC,
+                frameId: 0,
+                hostCaptureMs: 5001,
+                payload: new Uint8Array([0x11, 0x90]),
+                sampleRate: 48_000
+            }),
+            1001
+        );
+        pipeline.pushPacket(
+            makePacket({
+                channels: 2,
+                codec: DHWA_CODEC_ID.AAC,
+                flags: 0,
+                frameId: 2,
+                hostCaptureMs: 5020,
+                payload: new Uint8Array([0x21, 0x02]),
+                sampleRate: 48_000
+            }),
+            1020
+        );
+        await flush();
+        expect(decoder?.configs).toHaveLength(1);
+
+        // Push 130 packets advancing clock 1 ms each so the first 12 entries are evicted past capacity 120.
+        for (let idx = 0; idx < 130; idx += 1) {
+            env.advanceTime(1);
+            pipeline.pushPacket(
+                makePacket({
+                    channels: 2,
+                    codec: DHWA_CODEC_ID.AAC,
+                    flags: 0,
+                    frameId: 3 + idx,
+                    hostCaptureMs: 5040 + idx * 20,
+                    payload: new Uint8Array([0x21, idx & 0xff]),
+                    sampleRate: 48_000
+                }),
+                1040 + idx
+            );
+        }
+
+        // At now = 130 (since start 0 + 130 advances), oldest surviving entry was pushed at t = 11 (decode latency 119 ms, not 130 ms).
+        decoder?.emitOutput(createFakeAudioData(999_999_999));
+        expect(pipeline.getMetrics().audioDecodeP50Ms).toBe(119);
+        pipeline.destroy();
+    });
 });

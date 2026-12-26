@@ -198,6 +198,8 @@ describe('startWebRtcMediaSession', () => {
             receiveTime: 0,
             rtpTimestamp: 90_000
         });
+        expect(stage.rvfcCallbacks.length).toBeGreaterThanOrEqual(3);
+        expect(new Set(stage.rvfcCallbacks).size).toBe(1);
 
         env.advanceTime(500);
         env.fireRaf();

@@ -150,7 +150,9 @@ export function deriveStatus(state: ReceiverState): StatusSnapshot {
             session === null
                 ? null
                 : Object.freeze({
+                      captureStrategy: session.captureStrategy,
                       mode: session.mode,
+                      overlayMode: session.overlay,
                       sessionId: session.sessionId,
                       stage: session.stage
                   }),
@@ -173,7 +175,9 @@ export function sameStatus(
         a?.phase === b.phase &&
         a.streamFailure === b.streamFailure &&
         a.stream?.sessionId === b.stream?.sessionId &&
-        a.stream?.stage === b.stream?.stage
+        a.stream?.stage === b.stream?.stage &&
+        a.stream?.overlayMode === b.stream?.overlayMode &&
+        a.stream?.captureStrategy === b.stream?.captureStrategy
     );
 }
 

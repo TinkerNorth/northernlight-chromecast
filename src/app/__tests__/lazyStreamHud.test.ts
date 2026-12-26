@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import type { CaptureStrategy } from '../../domain/protocol';
 import { createLazyStreamHud } from '../lazyStreamHud';
 import type { HudMode, StreamHudPort } from '../streamHud';
 import * as streamParts from '../streamParts';
@@ -7,6 +8,7 @@ import { flush } from './receiver.helpers';
 interface RecordingHud {
     readonly hud: StreamHudPort;
     readonly starts: {
+        readonly captureStrategy: CaptureStrategy | null;
         readonly isCurrent: () => boolean;
         readonly mode: HudMode;
     }[];
@@ -19,6 +21,7 @@ interface RecordingHud {
  */
 function createRecordingHud(): RecordingHud {
     const starts: {
+        readonly captureStrategy: CaptureStrategy | null;
         readonly isCurrent: () => boolean;
         readonly mode: HudMode;
     }[] = [];
@@ -26,8 +29,8 @@ function createRecordingHud(): RecordingHud {
 
     return {
         hud: {
-            start: (mode, isCurrent): void => {
-                starts.push({ isCurrent, mode });
+            start: (mode, isCurrent, captureStrategy = null): void => {
+                starts.push({ captureStrategy, isCurrent, mode });
             },
             stop: (): void => {
                 stops += 1;
@@ -52,17 +55,20 @@ describe('createLazyStreamHud', () => {
         expect(Object.isFrozen(hud)).toBe(true);
         expect(loads).toBe(0);
 
-        hud.start('pinned', isCurrent);
+        hud.start('pinned', isCurrent, 'virtual');
         expect(recording.starts).toEqual([]);
 
         await flush();
         expect(loads).toBe(1);
-        expect(recording.starts).toEqual([{ isCurrent, mode: 'pinned' }]);
+        expect(recording.starts).toEqual([
+            { captureStrategy: 'virtual', isCurrent, mode: 'pinned' }
+        ]);
 
-        hud.start('intro', isCurrent);
+        hud.start('intro', isCurrent, 'mirror');
         expect(loads).toBe(1);
         expect(recording.starts).toHaveLength(2);
         expect(recording.starts[1]?.mode).toBe('intro');
+        expect(recording.starts[1]?.captureStrategy).toBe('mirror');
     });
 
     test('stopping before the load only cancels the pending start, and stops the HUD once it is loaded', async () => {

@@ -1,11 +1,17 @@
 import type { ClockSyncTracker } from '../domain/dhpp';
+import type { DhwcFrame } from '../domain/dhwc';
 import type {
     DhwcFrameReassembler,
     KeyframeRequestGate
 } from '../domain/dhwcReassembly';
 import type { MonotonicTimestampAnchor } from '../domain/monotonicTimestamp';
 import type { KeyframeReason } from '../domain/protocol';
-import type { FpsWindow, SampleWindow } from '../domain/rollingStats';
+import type {
+    FpsWindow,
+    InFlightDecodeRing,
+    InFlightTiming,
+    SampleWindow
+} from '../domain/rollingStats';
 import type { WebCodecsAudioPipeline } from './audioRenderers';
 import type { RafTracker } from './peerControl';
 import type { SessionHealth } from './sessionHealth';
@@ -27,29 +33,22 @@ import type {
  */
 export const FRAME_WANTED_MS = 80;
 
-export interface InFlightDecodeMeta {
+export const MAX_DELAYED_VIDEO_FRAMES = 32;
+
+export interface PendingVideoFrame {
     readonly arrivalMs: number;
-    readonly decodeStartMs: number;
-    readonly hostDrawMs: number;
+    readonly frame: DhwcFrame;
 }
 
-export interface DcVideoChunk {
-    readonly arrivalMs: number;
-    readonly frameId: number;
-    readonly hostDrawMs: number;
-    readonly isKey: boolean;
-    readonly payload: Uint8Array;
-}
-
-export interface DelayedVideoFrame {
-    readonly frame: StreamVideoFrameLike;
-    readonly meta: InFlightDecodeMeta | undefined;
-    readonly targetPresentMs: number;
-}
-
-export interface PendingRafFrame {
-    readonly frame: StreamVideoFrameLike;
-    readonly meta: InFlightDecodeMeta | undefined;
+export interface DelayedFrameRing {
+    readonly clear: () => void;
+    readonly drain: (nowMs: number) => number;
+    readonly push: (
+        frame: StreamVideoFrameLike,
+        hostDrawMs: number,
+        targetPresentMs: number
+    ) => boolean;
+    readonly size: () => number;
 }
 
 export interface DcAudio {
@@ -91,7 +90,8 @@ export interface DcState {
     owedFrameId: number | null;
     /** Why a keyframe is owed, or null when none is. */
     owedReason: KeyframeReason | null;
-    pendingRafEntry: PendingRafFrame | null;
+    pendingRafFrame: StreamVideoFrameLike | null;
+    pendingRafHostDrawMs: number;
     pingSeq: number;
     qMax: number;
     rendered: boolean;
@@ -126,12 +126,12 @@ export interface DcContext extends DcDeps {
     readonly decodeFpsWindow: FpsWindow;
     readonly decoderEvents: DcDecoderEvents;
     readonly decodeWindow: SampleWindow;
-    readonly delayedFrames: DelayedVideoFrame[];
+    readonly delayedFrames: DelayedFrameRing;
     readonly drawWindow: SampleWindow;
-    readonly inFlightDecode: Map<number, InFlightDecodeMeta>;
+    readonly inFlightDecode: InFlightDecodeRing;
     readonly intervals: number[];
     readonly keyframeGate: KeyframeRequestGate;
-    readonly pendingDuringConfig: DcVideoChunk[];
+    readonly pendingDuringConfig: PendingVideoFrame[];
     readonly presentE2eWindow: SampleWindow;
     readonly rafTracker: RafTracker;
     readonly reassembler: DhwcFrameReassembler;
@@ -172,7 +172,8 @@ export function createDcState(
         observedFrameId: 0,
         owedFrameId: null,
         owedReason: null,
-        pendingRafEntry: null,
+        pendingRafFrame: null,
+        pendingRafHostDrawMs: Number.NaN,
         pingSeq: 0,
         qMax: 0,
         rendered: false,
@@ -182,11 +183,71 @@ export function createDcState(
     };
 }
 
+const DECODER_HEALTHY_AFTER_MS = 10_000;
+
+export interface ForgivableDecoderState {
+    decoderHealthySinceMs: number | null;
+    decoderRecoveries: number;
+}
+
+export interface DecodeTimingTarget {
+    readonly arrivalE2eWindow: SampleWindow;
+    readonly clockSync: ClockSyncTracker;
+    readonly decodeWindow: SampleWindow;
+}
+
+export interface ClosableDecoder {
+    readonly close: () => void;
+    readonly state: string;
+}
+
 /**
- * Close a VideoDecoder unless it is already closed, ignoring close races.
- * @param target - Decoder to close.
+ * Forget past decoder recoveries once the decoder has worked cleanly for
+ * DECODER_HEALTHY_AFTER_MS.
+ * @param state - Decoder recovery state.
+ * @param nowMs - Client time a frame was decoded.
  */
-export function closeDecoderSafely(target: StreamVideoDecoderLike): void {
+export function forgiveDecoder(
+    state: ForgivableDecoderState,
+    nowMs: number
+): void {
+    if (state.decoderRecoveries === 0) {
+        return;
+    }
+
+    state.decoderHealthySinceMs ??= nowMs;
+
+    if (nowMs - state.decoderHealthySinceMs >= DECODER_HEALTHY_AFTER_MS) {
+        state.decoderRecoveries = 0;
+    }
+}
+
+/**
+ * Record decode latency and arrival end-to-end latency for a decoded video or
+ * audio frame.
+ * @param target - Timing windows and clock sync tracker.
+ * @param meta - In-flight submit timing metadata.
+ * @param decodeDoneMs - Client time the decoder emitted the frame.
+ */
+export function recordDecodeTiming(
+    target: DecodeTimingTarget,
+    meta: InFlightTiming,
+    decodeDoneMs: number
+): void {
+    target.decodeWindow.push(decodeDoneMs - meta.decodeStartMs);
+
+    const expectedClientMs = target.clockSync.hostToClientMs(meta.hostMs);
+
+    if (expectedClientMs !== null) {
+        target.arrivalE2eWindow.push(meta.arrivalMs - expectedClientMs);
+    }
+}
+
+/**
+ * Close a WebCodecs decoder unless it is already closed, ignoring close races.
+ * @param target - Video or audio decoder to close.
+ */
+export function closeDecoderSafely(target: ClosableDecoder): void {
     try {
         if (target.state !== 'closed') {
             target.close();

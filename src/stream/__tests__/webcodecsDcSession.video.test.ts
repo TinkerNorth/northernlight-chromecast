@@ -253,6 +253,13 @@ describe('startWebCodecsDcSession', () => {
             videoPlaybackTotal: null
         });
 
+        const beforeBurst = await started.session.getMetrics();
+        const decodeP50BeforeBurst =
+            beforeBurst.metrics !== null && 'decodeP50Ms' in beforeBurst.metrics
+                ? beforeBurst.metrics.decodeP50Ms
+                : null;
+        const firstBurstChunkIndex = env.encodedVideoChunks.length;
+
         for (let frameId = 30; frameId <= 160; frameId += 1) {
             videoDc?.emitMessage(
                 encodeDhwcChunk(
@@ -260,7 +267,7 @@ describe('startWebCodecsDcSession', () => {
                         chunkCount: 1,
                         chunkIdx: 0,
                         codec: DHWC_CODEC_ID.H264_AVCC,
-                        flags: 0,
+                        flags: frameId === 30 ? DHWC_FLAG.KEY : 0,
                         frameId,
                         hostDrawMs: 5000 + frameId
                     },
@@ -268,6 +275,23 @@ describe('startWebCodecsDcSession', () => {
                 )
             );
         }
+
+        // Frame 30's timestamp was evicted past capacity 120: emitting it does not record a decode sample.
+        const evictedTimestamp =
+            env.encodedVideoChunks[firstBurstChunkIndex]?.timestamp ??
+            Number.NaN;
+
+        env.advanceTime(500);
+        decoder?.emitOutput(createFakeVideoFrame(evictedTimestamp, 1920, 1080));
+
+        const afterEvicted = await started.session.getMetrics();
+        const decodeP50AfterEvicted =
+            afterEvicted.metrics !== null &&
+            'decodeP50Ms' in afterEvicted.metrics
+                ? afterEvicted.metrics.decodeP50Ms
+                : null;
+
+        expect(decodeP50AfterEvicted).toBe(decodeP50BeforeBurst);
 
         const remoteVideoDc = createFakeDataChannel('video', 'open');
         const remoteClockDc = createFakeDataChannel('clock', 'open');

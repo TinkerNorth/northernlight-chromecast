@@ -26,16 +26,8 @@ function buildDcMetrics(ctx: DcContext): WebCodecsDcMetrics {
         (renderer.droppedCount?.() ?? 0);
 
     return Object.freeze({
+        ...audio,
         arrivalE2eP50Ms: ctx.arrivalE2eWindow.percentiles().p50,
-        audioArrivalE2eP50Ms: audio.audioArrivalE2eP50Ms,
-        audioChannels: audio.audioChannels,
-        audioCodec: audio.audioCodec,
-        audioDecodeP50Ms: audio.audioDecodeP50Ms,
-        audioError: audio.audioError,
-        audioFramesDecoded: audio.audioFramesDecoded,
-        audioFramesDropped: audio.audioFramesDropped,
-        audioOutputLatencyMs: audio.audioOutputLatencyMs,
-        audioRender: audio.audioRender,
         channelsRefused: state.channelsRefused,
         codec: lookupDhwcCodec(state.decoderConfiguredCodec)?.name ?? null,
         decodeP50Ms: decodeStats.p50,
@@ -54,7 +46,7 @@ function buildDcMetrics(ctx: DcContext): WebCodecsDcMetrics {
         qMax: state.qMax,
         rafFps: ctx.rafTracker.fps(),
         render: renderer.kind,
-        rttMs: ctx.clockSync.summary().rttMinMs,
+        rttMs: ctx.clockSync.rttMinMs(),
         unorderedVideo: request.unorderedVideo,
         videoPlaybackDropped: playback?.droppedVideoFrames ?? null,
         videoPlaybackTotal: playback?.totalVideoFrames ?? null,

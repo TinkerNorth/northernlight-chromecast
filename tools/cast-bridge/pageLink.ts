@@ -104,6 +104,15 @@ export const LINK_SCRIPT = `
         constructor(...args) {
             super(...args);
             peers.add(this);
+            this.addEventListener('connectionstatechange', () => {
+                if (this.connectionState === 'closed') {
+                    peers.delete(this);
+                }
+            });
+        }
+        close() {
+            peers.delete(this);
+            super.close();
         }
     };
     const readInboundAudio = async () => {

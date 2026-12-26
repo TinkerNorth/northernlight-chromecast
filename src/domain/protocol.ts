@@ -23,10 +23,15 @@ export type CommandType =
     | 'STOP'
     | 'STREAM_ANSWER'
     | 'STREAM_ICE'
+    | 'STREAM_OVERLAY'
     | 'STREAM_START'
     | 'STREAM_STATS'
     | 'STREAM_STOP'
     | 'STREAM_SYNC_DELAY';
+
+export type CaptureStrategy = 'mirror' | 'virtual';
+
+export type StopReason = 'appExited' | 'closed' | 'failed' | 'stopped';
 
 export type StreamMode = 'webcodecs-dc' | 'webrtc-media';
 
@@ -90,7 +95,9 @@ export interface DisplaySize {
 }
 
 export interface StreamStatus {
+    readonly captureStrategy: CaptureStrategy | null;
     readonly mode: StreamMode;
+    readonly overlayMode: StreamOverlayMode;
     readonly sessionId: string;
     readonly stage: StreamStage;
 }
@@ -108,14 +115,21 @@ export interface SimpleCommand {
 
 export interface StopCommand {
     /** Why the sender ends it; null for no reason or one not known here. */
-    readonly reason: 'failed' | null;
+    readonly reason: StopReason | null;
     readonly requestId: string | null;
     readonly type: 'STOP';
+}
+
+export interface StreamOverlayCommand {
+    readonly overlay: StreamOverlayMode;
+    readonly requestId: string | null;
+    readonly type: 'STREAM_OVERLAY';
 }
 
 export interface StreamStartCommand {
     readonly audio: boolean;
     readonly audioRender: WebCodecsAudioRenderMode;
+    readonly captureStrategy: CaptureStrategy | null;
     readonly dcAudio: boolean;
     readonly frameKeepalive: boolean;
     readonly hintMs: number | null;
@@ -156,6 +170,7 @@ export type IncomingCommand =
     | StopCommand
     | StreamAnswerCommand
     | StreamIceCommand
+    | StreamOverlayCommand
     | StreamStartCommand
     | StreamSyncDelayCommand;
 
@@ -438,6 +453,29 @@ export function isStreamOverlayMode(
 }
 
 /**
+ * Tell whether a value is a supported capture strategy.
+ * @param value - Candidate captureStrategy field.
+ * @returns True for virtual or mirror.
+ */
+export function isCaptureStrategy(value: unknown): value is CaptureStrategy {
+    return value === 'mirror' || value === 'virtual';
+}
+
+/**
+ * Read a known STOP reason, collapsing any other value to null.
+ * @param value - Candidate reason field.
+ * @returns Recognized StopReason or null.
+ */
+function readStopReason(value: unknown): StopReason | null {
+    return value === 'appExited' ||
+        value === 'closed' ||
+        value === 'failed' ||
+        value === 'stopped'
+        ? value
+        : null;
+}
+
+/**
  * Tell whether a value is a supported stream presentation mode.
  * @param value - Candidate present field.
  * @returns True for immediate or raf.
@@ -518,83 +556,93 @@ interface OptionalField<T> {
     readonly key: string;
 }
 
-const PRESENT_FIELD: OptionalField<StreamPresentMode> = Object.freeze({
-    error: 'present must be immediate or raf',
-    fallback: 'immediate',
-    isValid: isStreamPresentMode,
-    key: 'present'
-});
+/**
+ * Build a frozen acceptance result for parseCommand.
+ * @param command - Validated command record.
+ * @returns Frozen accepted ParsedCommand.
+ */
+function accept(command: IncomingCommand): ParsedCommand {
+    return Object.freeze({ command: Object.freeze(command), ok: true });
+}
 
-const AUDIO_FIELD: OptionalField<boolean> = Object.freeze({
-    error: 'audio must be a boolean',
-    fallback: false,
-    isValid: isBoolean,
-    key: 'audio'
-});
+/**
+ * Build an optional field validation descriptor.
+ * @param key - Command property name.
+ * @param fallback - Default value when absent or null.
+ * @param isValid - Predicate narrowing non-null values.
+ * @param error - Validation error returned when malformed.
+ * @returns OptionalField descriptor.
+ */
+function optionalField<T>(
+    key: string,
+    fallback: T,
+    isValid: (value: unknown) => value is T,
+    error: string
+): OptionalField<T> {
+    return { error, fallback, isValid, key };
+}
 
-const AUDIO_RENDER_FIELD: OptionalField<WebCodecsAudioRenderMode> =
-    Object.freeze({
-        error: 'audioRender must be auto, mstg or webaudio',
-        fallback: 'auto',
-        isValid: isWebCodecsAudioRenderMode,
-        key: 'audioRender'
-    });
+/**
+ * Build an optional boolean field descriptor defaulting to false.
+ * @param key - Command property name.
+ * @returns OptionalField descriptor for a boolean option.
+ */
+function boolField(key: string): OptionalField<boolean> {
+    return optionalField(key, false, isBoolean, `${key} must be a boolean`);
+}
 
-const OVERLAY_FIELD: OptionalField<StreamOverlayMode> = Object.freeze({
-    error: 'overlay must be off, intro or pinned',
-    fallback: 'off',
-    isValid: isStreamOverlayMode,
-    key: 'overlay'
-});
-
-const UNORDERED_VIDEO_FIELD: OptionalField<boolean> = Object.freeze({
-    error: 'unorderedVideo must be a boolean',
-    fallback: false,
-    isValid: isBoolean,
-    key: 'unorderedVideo'
-});
-
-const DC_AUDIO_FIELD: OptionalField<boolean> = Object.freeze({
-    error: 'dcAudio must be a boolean',
-    fallback: false,
-    isValid: isBoolean,
-    key: 'dcAudio'
-});
-
-const FRAME_KEEPALIVE_FIELD: OptionalField<boolean> = Object.freeze({
-    error: 'frameKeepalive must be a boolean',
-    fallback: false,
-    isValid: isBoolean,
-    key: 'frameKeepalive'
-});
-
-const HINT_MS_FIELD: OptionalField<number | null> = Object.freeze({
-    error: 'hintMs must be a finite number between 0 and 4000',
-    fallback: null,
-    isValid: isValidHintMs,
-    key: 'hintMs'
-});
-
-const VIDEO_SYNC_DELAY_FIELD: OptionalField<number> = Object.freeze({
-    error: 'videoSyncDelayMs must be an integer between 0 and 500',
-    fallback: 0,
-    isValid: isValidVideoSyncDelayMs,
-    key: 'videoSyncDelayMs'
-});
-
-const SDP_MID_FIELD: OptionalField<string | null> = Object.freeze({
-    error: 'sdpMid must be a string or null',
-    fallback: null,
-    isValid: isValidSdpMid,
-    key: 'sdpMid'
-});
-
-const SDP_MLINE_INDEX_FIELD: OptionalField<number | null> = Object.freeze({
-    error: 'sdpMLineIndex must be an integer between 0 and 65535',
-    fallback: null,
-    isValid: isValidSdpMLineIndex,
-    key: 'sdpMLineIndex'
-});
+const PRESENT_FIELD = optionalField<StreamPresentMode>(
+    'present',
+    'immediate',
+    isStreamPresentMode,
+    'present must be immediate or raf'
+);
+const AUDIO_FIELD = boolField('audio');
+const AUDIO_RENDER_FIELD = optionalField<WebCodecsAudioRenderMode>(
+    'audioRender',
+    'auto',
+    isWebCodecsAudioRenderMode,
+    'audioRender must be auto, mstg or webaudio'
+);
+const OVERLAY_FIELD = optionalField<StreamOverlayMode>(
+    'overlay',
+    'off',
+    isStreamOverlayMode,
+    'overlay must be off, intro or pinned'
+);
+const CAPTURE_STRATEGY_FIELD = optionalField<CaptureStrategy | null>(
+    'captureStrategy',
+    null,
+    isCaptureStrategy,
+    'captureStrategy must be virtual or mirror'
+);
+const UNORDERED_VIDEO_FIELD = boolField('unorderedVideo');
+const DC_AUDIO_FIELD = boolField('dcAudio');
+const FRAME_KEEPALIVE_FIELD = boolField('frameKeepalive');
+const HINT_MS_FIELD = optionalField<number | null>(
+    'hintMs',
+    null,
+    isValidHintMs,
+    'hintMs must be a finite number between 0 and 4000'
+);
+const VIDEO_SYNC_DELAY_FIELD = optionalField<number>(
+    'videoSyncDelayMs',
+    0,
+    isValidVideoSyncDelayMs,
+    'videoSyncDelayMs must be an integer between 0 and 500'
+);
+const SDP_MID_FIELD = optionalField<string | null>(
+    'sdpMid',
+    null,
+    isValidSdpMid,
+    'sdpMid must be a string or null'
+);
+const SDP_MLINE_INDEX_FIELD = optionalField<number | null>(
+    'sdpMLineIndex',
+    null,
+    isValidSdpMLineIndex,
+    'sdpMLineIndex must be an integer between 0 and 65535'
+);
 
 const RENDER_ERRORS: Readonly<Record<StreamMode, string>> = Object.freeze({
     'webcodecs-dc':
@@ -710,9 +758,16 @@ function readStreamStartOptions(
         return FRAME_KEEPALIVE_FIELD.error;
     }
 
+    const captureStrategy = readOptional(data, CAPTURE_STRATEGY_FIELD);
+
+    if (captureStrategy === undefined) {
+        return CAPTURE_STRATEGY_FIELD.error;
+    }
+
     return {
         audio,
         audioRender,
+        captureStrategy,
         dcAudio,
         frameKeepalive,
         hintMs,
@@ -751,23 +806,38 @@ function parseStreamStart(
         return refuse(options, requestId);
     }
 
-    return Object.freeze({
-        command: Object.freeze({
-            audio: options.audio,
-            audioRender: options.audioRender,
-            dcAudio: options.dcAudio,
-            frameKeepalive: options.frameKeepalive,
-            hintMs: options.hintMs,
-            mode,
-            overlay: options.overlay,
-            present: options.present,
-            render,
-            requestId,
-            type: 'STREAM_START',
-            unorderedVideo: options.unorderedVideo,
-            videoSyncDelayMs: options.videoSyncDelayMs
-        }),
-        ok: true
+    return accept({
+        ...options,
+        mode,
+        render,
+        requestId,
+        type: 'STREAM_START'
+    });
+}
+
+/**
+ * Parse and validate a STREAM_OVERLAY command payload, accepting either
+ * overlay or overlayMode for live telemetry HUD toggling.
+ * @param data - Plain command record.
+ * @param requestId - Validated requestId.
+ * @returns Frozen ParsedCommand.
+ */
+function parseStreamOverlay(
+    data: Readonly<Record<string, unknown>>,
+    requestId: string | null
+): ParsedCommand {
+    const rawOverlay = readOwn(data, 'overlay');
+    const raw =
+        rawOverlay === undefined ? readOwn(data, 'overlayMode') : rawOverlay;
+
+    if (!isStreamOverlayMode(raw)) {
+        return refuse(OVERLAY_FIELD.error, requestId);
+    }
+
+    return accept({
+        overlay: raw,
+        requestId,
+        type: 'STREAM_OVERLAY'
     });
 }
 
@@ -787,13 +857,10 @@ function parseStreamSyncDelay(
         return refuse(VIDEO_SYNC_DELAY_FIELD.error, requestId);
     }
 
-    return Object.freeze({
-        command: Object.freeze({
-            requestId,
-            type: 'STREAM_SYNC_DELAY',
-            videoSyncDelayMs: videoSyncDelayRaw
-        }),
-        ok: true
+    return accept({
+        requestId,
+        type: 'STREAM_SYNC_DELAY',
+        videoSyncDelayMs: videoSyncDelayRaw
     });
 }
 
@@ -823,14 +890,11 @@ function parseStreamAnswer(
         return refuse('sdp must be a non-empty string', requestId);
     }
 
-    return Object.freeze({
-        command: Object.freeze({
-            requestId,
-            sdp,
-            sessionId,
-            type: 'STREAM_ANSWER'
-        }),
-        ok: true
+    return accept({
+        requestId,
+        sdp,
+        sessionId,
+        type: 'STREAM_ANSWER'
     });
 }
 
@@ -884,16 +948,13 @@ function parseStreamIce(
         return refuse(SDP_MLINE_INDEX_FIELD.error, requestId);
     }
 
-    return Object.freeze({
-        command: Object.freeze({
-            candidate,
-            requestId,
-            sdpMid,
-            sdpMLineIndex,
-            sessionId,
-            type: 'STREAM_ICE'
-        }),
-        ok: true
+    return accept({
+        candidate,
+        requestId,
+        sdpMid,
+        sdpMLineIndex,
+        sessionId,
+        type: 'STREAM_ICE'
     });
 }
 
@@ -921,19 +982,17 @@ export function parseCommand(data: unknown): ParsedCommand {
         type === 'STREAM_STATS' ||
         type === 'STREAM_STOP'
     ) {
-        return Object.freeze({
-            command: Object.freeze({ requestId, type }),
-            ok: true
-        });
+        return accept({ requestId, type });
     }
 
     if (type === 'STOP') {
-        const reason = readOwn(data, 'reason') === 'failed' ? 'failed' : null;
+        const reason = readStopReason(readOwn(data, 'reason'));
 
-        return Object.freeze({
-            command: Object.freeze({ reason, requestId, type }),
-            ok: true
-        });
+        return accept({ reason, requestId, type });
+    }
+
+    if (type === 'STREAM_OVERLAY') {
+        return parseStreamOverlay(data, requestId);
     }
 
     if (type === 'STREAM_START') {

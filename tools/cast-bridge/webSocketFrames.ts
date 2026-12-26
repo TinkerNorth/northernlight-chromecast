@@ -161,32 +161,47 @@ function readClientFrame(bytes: Buffer): SocketFrame | 'error' | 'more' {
 export function createSocketReader(): SocketReader {
     let buffered = Buffer.alloc(0);
     let ended = false;
-    let message: Buffer | null = null;
+    let messageBytes = 0;
+    let messageParts: Buffer[] | null = null;
 
     const readData = (frame: SocketFrame): SocketEvent | null => {
         const isFirst = frame.opcode === OPCODE.TEXT;
 
         if (
-            isFirst !== (message === null) ||
+            isFirst !== (messageParts === null) ||
             (!isFirst && frame.opcode !== OPCODE.CONTINUATION)
         ) {
             return { type: 'error' };
         }
 
-        const joined: Buffer = Buffer.concat([
-            message ?? Buffer.alloc(0),
-            frame.payload
-        ]);
+        const totalBytes = messageBytes + frame.payload.byteLength;
 
-        if (joined.byteLength > MAX_SOCKET_MESSAGE_BYTES) {
+        if (totalBytes > MAX_SOCKET_MESSAGE_BYTES) {
             return { type: 'error' };
         }
 
-        message = frame.final ? null : joined;
+        if (isFirst && frame.final) {
+            return { text: frame.payload.toString('utf8'), type: 'text' };
+        }
 
-        return frame.final
-            ? { text: joined.toString('utf8'), type: 'text' }
-            : null;
+        const parts = messageParts ?? [];
+
+        parts.push(frame.payload);
+
+        if (!frame.final) {
+            messageParts = parts;
+            messageBytes = totalBytes;
+
+            return null;
+        }
+
+        messageParts = null;
+        messageBytes = 0;
+
+        return {
+            text: Buffer.concat(parts, totalBytes).toString('utf8'),
+            type: 'text'
+        };
     };
     const readFrame = (frame: SocketFrame): SocketEvent | null => {
         switch (frame.opcode) {

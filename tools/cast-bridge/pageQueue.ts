@@ -49,6 +49,7 @@ export function createPageQueue(socket: Duplex): PageQueue {
     const shares = new Map<string, Share>();
     let waiting: Waiting[] = [];
     let bytes = 0;
+    let paidBytes = 0;
 
     const account = ({ frame, payer }: Waiting, sign: -1 | 1): void => {
         const change = sign * frame.byteLength;
@@ -56,6 +57,8 @@ export function createPageQueue(socket: Duplex): PageQueue {
         bytes += change;
 
         if (payer !== null) {
+            paidBytes += change;
+
             const before = shares.get(payer) ?? NO_SHARE;
             const left = before.bytes + change;
 
@@ -102,16 +105,20 @@ export function createPageQueue(socket: Duplex): PageQueue {
     };
     const findHeaviest = (): string | undefined => {
         // One that is gone outweighs every one that is there.
-        const weigh = ({ bytes: own, isGone }: Share): number =>
-            isGone ? MAX_PAGE_WAITING_BYTES_IN_ALL + own : own;
-        const [heaviest] = [...shares].sort(
-            ([, a], [, b]) => weigh(b) - weigh(a)
-        );
+        let bestId: string | undefined;
+        let bestWeight = -1;
 
-        return heaviest?.[0];
+        for (const [id, { bytes: own, isGone }] of shares) {
+            const weight = isGone ? MAX_PAGE_WAITING_BYTES_IN_ALL + own : own;
+
+            if (weight > bestWeight) {
+                bestWeight = weight;
+                bestId = id;
+            }
+        }
+
+        return bestId;
     };
-    const paidInAll = (): number =>
-        [...shares.values()].reduce((sum, { bytes: own }) => sum + own, 0);
 
     socket.on('drain', write);
 
@@ -121,11 +128,14 @@ export function createPageQueue(socket: Duplex): PageQueue {
 
             push({ frame, isSenderList: false, payer });
 
-            while (paidInAll() > MAX_PAGE_WAITING_BYTES) {
+            let excess = paidBytes - MAX_PAGE_WAITING_BYTES;
+
+            while (excess > 0) {
                 const heaviest = String(findHeaviest());
 
                 remove((entry) => entry.payer === heaviest);
                 removed.push(heaviest);
+                excess = paidBytes - MAX_PAGE_WAITING_BYTES;
             }
 
             return removed;

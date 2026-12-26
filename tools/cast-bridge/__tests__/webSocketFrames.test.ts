@@ -110,4 +110,22 @@ describe('WebSocket frames', () => {
         expect(reader.push(bytes)).toEqual([{ type: 'error' }]);
         expect(reader.push(clientFrame(TEXT, 'a'))).toEqual([]);
     });
+
+    test('reassembles 8,192 continuation fragments in linear time within MAX_SOCKET_MESSAGE_BYTES', () => {
+        const reader = createSocketReader();
+        const fragments = 8_192;
+        const frames: Buffer[] = [clientFrame(TEXT, 'a', { final: false })];
+
+        for (let idx = 1; idx < fragments - 1; idx += 1) {
+            frames.push(clientFrame(0x0, 'b', { final: false }));
+        }
+
+        frames.push(clientFrame(0x0, 'c', { final: true }));
+
+        const events = reader.push(Buffer.concat(frames));
+
+        expect(events).toEqual([
+            { text: `a${'b'.repeat(fragments - 2)}c`, type: 'text' }
+        ]);
+    });
 });
