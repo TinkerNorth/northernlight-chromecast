@@ -186,7 +186,13 @@ describe('receiver view: the status senders are told', () => {
 
         expect(live).toEqual({
             phase: 'streaming',
-            stream: { mode: 'webcodecs-dc', sessionId: 's-1', stage: 'live' },
+            stream: {
+                captureStrategy: null,
+                mode: 'webcodecs-dc',
+                overlayMode: 'off',
+                sessionId: 's-1',
+                stage: 'live'
+            },
             streamFailure: null
         });
         expect(Object.isFrozen(live)).toBe(true);
@@ -229,12 +235,27 @@ describe('receiver view: the status senders are told', () => {
                 deriveStatus(
                     run(liveState(), [
                         received('s1', {
+                            overlay: 'pinned',
+                            requestId: 'ov-1',
+                            type: 'STREAM_OVERLAY'
+                        })
+                    ]).state
+                )
+            )
+        ).toBe(false);
+        expect(
+            sameStatus(
+                live,
+                deriveStatus(
+                    run(liveState(), [
+                        received('s1', {
                             requestId: 'again',
                             type: 'STREAM_STOP'
                         }),
                         received('s1', {
                             audio: false,
                             audioRender: 'auto',
+                            captureStrategy: 'virtual',
                             dcAudio: false,
                             frameKeepalive: false,
                             hintMs: null,
@@ -252,6 +273,21 @@ describe('receiver view: the status senders are told', () => {
                 )
             )
         ).toBe(false);
+        expect(
+            sameStatus(
+                live,
+                Object.freeze({
+                    ...live,
+                    stream: Object.freeze({
+                        captureStrategy: 'virtual',
+                        mode: 'webcodecs-dc',
+                        overlayMode: 'off',
+                        sessionId: 's-1',
+                        stage: 'live'
+                    })
+                })
+            )
+        ).toBe(false);
     });
 
     test('builds a STATUS message that carries the request id, the protocol, the display and the receiver version', () => {
@@ -267,7 +303,13 @@ describe('receiver view: the status senders are told', () => {
             phase: 'streaming',
             protocol: 1,
             requestId: 'p1',
-            stream: { mode: 'webcodecs-dc', sessionId: 's-1', stage: 'live' },
+            stream: {
+                captureStrategy: null,
+                mode: 'webcodecs-dc',
+                overlayMode: 'off',
+                sessionId: 's-1',
+                stage: 'live'
+            },
             streamFailure: null,
             type: 'STATUS',
             version: '0.1.0'

@@ -1,11 +1,18 @@
 import { describe, expect, test } from 'vitest';
 import { DHWA_CODEC_ID, DHWA_FLAG, encodeDhwaPacket } from '../../domain/dhwa';
-import { DHWC_CODEC_ID, DHWC_FLAG, encodeDhwcChunk } from '../../domain/dhwc';
+import {
+    chunkDhwcFrame,
+    DHWC_CODEC_ID,
+    DHWC_FLAG,
+    encodeDhwcChunk
+} from '../../domain/dhwc';
 import {
     createFakeAudioData,
     createFakeStage,
     createFakeStreamEnv,
     createFakeVideoFrame,
+    createFakeWebGl2,
+    createFakeWebGpu,
     type FakeDataChannel,
     type FakeStreamEnv
 } from '../../test/fakeStreamScope';
@@ -218,23 +225,169 @@ describe('frame path laws', () => {
         }
     );
 
-    test.each([false, true])(
-        'a webrtc-media frame never calls back into the receiver after the first one, and arms or clears no timer (frames promised: %s)',
-        async (frameKeepalive) => {
+    test.each([
+        {
+            multiChunk: true,
+            render: 'webgl2',
+            unorderedVideo: true
+        },
+        {
+            multiChunk: false,
+            render: 'webgpu',
+            unorderedVideo: false
+        },
+        {
+            multiChunk: true,
+            render: 'mstg',
+            unorderedVideo: true
+        }
+    ] as const)(
+        'webcodecs-dc $render with unorderedVideo=$unorderedVideo, multiChunk=$multiChunk and repeated DESC obeys zero-callback/zero-timer laws across 600 frames',
+        async ({ multiChunk, render, unorderedVideo }) => {
+            const glBundle = createFakeWebGl2();
+            const gpuBundle = createFakeWebGpu();
+            const env = createFakeStreamEnv({
+                gpu:
+                    render === 'webgpu'
+                        ? {
+                              getPreferredCanvasFormat: (): string =>
+                                  'bgra8unorm',
+                              requestAdapter: async (): Promise<
+                                  typeof gpuBundle.adapter
+                              > => Promise.resolve(gpuBundle.adapter)
+                          }
+                        : undefined
+            });
+            const stage = createFakeStage({
+                canvasContext: (id) => {
+                    if (id === 'webgl2') {
+                        return glBundle.gl;
+                    }
+
+                    if (id === 'webgpu') {
+                        return gpuBundle.context;
+                    }
+
+                    return null;
+                }
+            });
+            const { callbacks, counters, scope } = instrument(env);
+
+            await startWebCodecsDcSession(
+                scope,
+                stage.port,
+                dcRequest({
+                    ...callbacks,
+                    audio: true,
+                    present: 'immediate',
+                    render,
+                    unorderedVideo
+                })
+            );
+
+            const video = env.pcs[0]?.channels.find(
+                (ch) => ch.label === 'video'
+            );
+            const videoU = env.pcs[0]?.channels.find(
+                (ch) => ch.label === 'video-u'
+            );
+            const deltaChannel = unorderedVideo ? videoU : video;
+            const decoder = env.decoders[0];
+            const desc = new Uint8Array([0x01, 0x64, 0x00, 0x2a]);
+
+            video?.emitMessage(videoChunk(0, DHWC_FLAG.DESC, desc));
+            video?.emitMessage(
+                videoChunk(1, DHWC_FLAG.KEY, new Uint8Array([1]))
+            );
+            await flush();
+            decoder?.emitOutput(createFakeVideoFrame(0, 1920, 1080));
+
+            if (render === 'mstg') {
+                await flush();
+                stage.emitFirstPicture();
+            }
+
+            env.fireRaf();
+            expect(counters.rendering).toBe(1);
+
+            const before = { ...counters };
+
+            for (let frame = 2; frame < FRAMES + 2; frame += 1) {
+                env.advanceTime(16);
+
+                if (frame % 60 === 0) {
+                    video?.emitMessage(
+                        videoChunk(frame * 10, DHWC_FLAG.DESC, desc)
+                    );
+                }
+
+                if (multiChunk) {
+                    const chunks = chunkDhwcFrame(
+                        {
+                            codec: DHWC_CODEC_ID.H264_AVCC,
+                            flags: 0,
+                            frameId: frame,
+                            hostDrawMs: 5_000 + frame,
+                            payload: new Uint8Array([1, 2, 3, 4, 5, 6])
+                        },
+                        2
+                    );
+
+                    for (const bytes of chunks) {
+                        deltaChannel?.emitMessage(bytes);
+                    }
+                } else {
+                    deltaChannel?.emitMessage(
+                        videoChunk(frame, 0, new Uint8Array([frame]))
+                    );
+                }
+
+                decoder?.emitOutput(
+                    createFakeVideoFrame(frame * 16_667, 1920, 1080)
+                );
+                env.fireRaf();
+            }
+
+            expect(decoder?.configs).toHaveLength(1);
+            expect(decoder?.decodedChunks.length).toBeGreaterThanOrEqual(
+                FRAMES
+            );
+            expect(counters).toEqual(before);
+        }
+    );
+
+    test.each([
+        { dcAudio: false, frameKeepalive: false },
+        { dcAudio: false, frameKeepalive: true },
+        { dcAudio: true, frameKeepalive: true }
+    ])(
+        'a webrtc-media frame never calls back into the receiver after the first one, and arms or clears no timer (frames promised: $frameKeepalive, dcAudio: $dcAudio)',
+        async ({ dcAudio, frameKeepalive }) => {
             const env = createFakeStreamEnv();
             const stage = createFakeStage();
             const { callbacks, counters, scope } = instrument(env);
 
             await startWebRtcMediaSession(scope, stage.port, {
-                ...dcRequest({ ...callbacks, frameKeepalive }),
+                ...dcRequest({ ...callbacks, dcAudio, frameKeepalive }),
                 mode: 'webrtc-media',
                 render: 'video'
             });
 
             const meta = env.pcs[0]?.channels.find((ch) => ch.label === 'meta');
+            const audio = env.pcs[0]?.channels.find(
+                (ch) => ch.label === 'audio'
+            );
+            const audioDecoder = env.audioDecoders[0];
 
             meta?.emitOpen();
             stage.emitRvfc(1_000, { presentationTime: 1_000, rtpTimestamp: 1 });
+
+            if (dcAudio) {
+                audio?.emitMessage(audioPacket(1));
+                await flush();
+                audioDecoder?.emitOutput(createFakeAudioData(0));
+            }
+
             expect(counters.rendering).toBe(1);
 
             const before = { ...counters };
@@ -252,9 +405,18 @@ describe('frame path laws', () => {
                     receiveTime: now - 4,
                     rtpTimestamp: frame
                 });
+
+                if (dcAudio) {
+                    audio?.emitMessage(audioPacket(frame));
+                    audioDecoder?.emitOutput(
+                        createFakeAudioData(frame * 20_000)
+                    );
+                }
+
                 env.fireRaf();
             }
 
+            expect(new Set(stage.rvfcCallbacks).size).toBe(1);
             expect(counters).toEqual(before);
         }
     );

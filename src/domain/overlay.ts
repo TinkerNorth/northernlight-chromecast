@@ -1,4 +1,5 @@
 import type {
+    CaptureStrategy,
     ResolvedAudioRenderMode,
     StreamMode,
     StreamOverlayMode,
@@ -43,6 +44,12 @@ const AUDIO_SINK_BADGES: Readonly<Record<ResolvedAudioRenderMode, string>> =
     Object.freeze({
         mstg: 'MSTG',
         webaudio: 'WA'
+    });
+
+const CAPTURE_STRATEGY_LABELS: Readonly<Record<CaptureStrategy, string>> =
+    Object.freeze({
+        mirror: 'Mirror',
+        virtual: 'Virtual'
     });
 
 export type OverlayPhase = 'fading' | 'hidden' | 'visible';
@@ -236,20 +243,52 @@ export function formatOverlayResolution(
 }
 
 /**
+ * Drop null entries from a candidate string list and freeze the result.
+ * @param items - Candidate strings with optional nulls.
+ * @returns Frozen array of non-null strings.
+ */
+function compactStrings(items: readonly (string | null)[]): readonly string[] {
+    return Object.freeze(items.filter((item): item is string => item !== null));
+}
+
+/**
+ * Format the combined video codec and optional capture strategy badge.
+ * @param codec - Wire codec or MIME name, or null.
+ * @param captureStrategy - Optional capture strategy from Satellite.
+ * @returns Formatted codec/strategy badge, or null when both are absent.
+ */
+function formatCodecStrategyBadge(
+    codec: string | null,
+    captureStrategy: CaptureStrategy | null
+): string | null {
+    const codecLabel = codec === null ? null : formatVideoCodecBadge(codec);
+    const strategyLabel =
+        captureStrategy === null
+            ? null
+            : CAPTURE_STRATEGY_LABELS[captureStrategy];
+
+    return codecLabel !== null && strategyLabel !== null
+        ? `${codecLabel} \u00b7 ${strategyLabel}`
+        : (codecLabel ?? strategyLabel);
+}
+
+/**
  * Build the visible view model shown before the first metrics arrive.
  * @param snapshot - Latest stream metrics snapshot without metrics.
  * @param phase - Visible or fading HUD phase.
+ * @param captureStrategy - Optional capture strategy from Satellite.
  * @returns Frozen OverlayViewModel with the mode badge and stream state.
  */
 function buildPendingViewModel(
     snapshot: OverlayMetricsSnapshot,
-    phase: OverlayPhase
+    phase: OverlayPhase,
+    captureStrategy: CaptureStrategy | null
 ): OverlayViewModel {
-    const badge =
-        snapshot.mode === null ? null : PENDING_MODE_BADGES[snapshot.mode];
-
     return Object.freeze({
-        badges: Object.freeze(badge === null ? [] : [badge]),
+        badges: compactStrings([
+            snapshot.mode === null ? null : PENDING_MODE_BADGES[snapshot.mode],
+            formatCodecStrategyBadge(null, captureStrategy)
+        ]),
         lines: Object.freeze([`STATE ${snapshot.state.toUpperCase()}`]),
         phase,
         title: OVERLAY_TITLE
@@ -260,19 +299,20 @@ function buildPendingViewModel(
  * Append the codec, resolution and audio badges shared by both stream modes.
  * @param leading - Mode-specific leading badges.
  * @param metrics - Active stream metrics.
+ * @param captureStrategy - Optional capture strategy from Satellite.
  * @returns Frozen badge list.
  */
 function withMediaBadges(
     leading: readonly string[],
-    metrics: WebCodecsDcMetrics | WebRtcMediaMetrics
+    metrics: WebCodecsDcMetrics | WebRtcMediaMetrics,
+    captureStrategy: CaptureStrategy | null
 ): readonly string[] {
-    const optional = [
-        metrics.codec === null ? null : formatVideoCodecBadge(metrics.codec),
+    return compactStrings([
+        ...leading,
+        formatCodecStrategyBadge(metrics.codec, captureStrategy),
         formatOverlayResolution(metrics.frameWidth, metrics.frameHeight),
         formatAudioBadge(metrics)
-    ].filter((badge): badge is string => badge !== null);
-
-    return Object.freeze([...leading, ...optional]);
+    ]);
 }
 
 /**
@@ -301,27 +341,28 @@ function formatWebRtcAudioLine(metrics: WebRtcMediaMetrics): string | null {
  * Build the visible view model for a WebCodecs DataChannel session.
  * @param metrics - Active WebCodecs DataChannel metrics.
  * @param phase - Visible or fading HUD phase.
+ * @param captureStrategy - Optional capture strategy from Satellite.
  * @returns Frozen OverlayViewModel.
  */
 function buildDcViewModel(
     metrics: WebCodecsDcMetrics,
-    phase: OverlayPhase
+    phase: OverlayPhase,
+    captureStrategy: CaptureStrategy | null
 ): OverlayViewModel {
-    const lines = [
-        `FPS ${formatFps(metrics.fps)}  E2E ${formatMs(metrics.presentE2eP50Ms ?? metrics.arrivalE2eP50Ms)}  RTT ${formatMs(metrics.rttMs)}`,
-        `DEC ${formatMs(metrics.decodeP50Ms)}  DRAW ${formatMs(metrics.drawP50Ms)}  DROP ${metrics.framesDropped}  Q ${metrics.qMax}  IDR ${metrics.keyframeRequests}`,
-        formatDcAudioLine(metrics)
-    ].filter((line): line is string => line !== null);
-
     return Object.freeze({
         badges: withMediaBadges(
             [
                 metrics.unorderedVideo ? 'WC-DC U' : 'WC-DC',
                 metrics.render.toUpperCase()
             ],
-            metrics
+            metrics,
+            captureStrategy
         ),
-        lines: Object.freeze(lines),
+        lines: compactStrings([
+            `FPS ${formatFps(metrics.fps)}  E2E ${formatMs(metrics.presentE2eP50Ms ?? metrics.arrivalE2eP50Ms)}  RTT ${formatMs(metrics.rttMs)}`,
+            `DEC ${formatMs(metrics.decodeP50Ms)}  DRAW ${formatMs(metrics.drawP50Ms)}  DROP ${metrics.framesDropped}  Q ${metrics.qMax}  IDR ${metrics.keyframeRequests}`,
+            formatDcAudioLine(metrics)
+        ]),
         phase,
         title: OVERLAY_TITLE
     });
@@ -331,21 +372,21 @@ function buildDcViewModel(
  * Build the visible view model for a WebRTC media session.
  * @param metrics - Active WebRTC media metrics.
  * @param phase - Visible or fading HUD phase.
+ * @param captureStrategy - Optional capture strategy from Satellite.
  * @returns Frozen OverlayViewModel.
  */
 function buildWebRtcViewModel(
     metrics: WebRtcMediaMetrics,
-    phase: OverlayPhase
+    phase: OverlayPhase,
+    captureStrategy: CaptureStrategy | null
 ): OverlayViewModel {
-    const lines = [
-        `FPS ${formatFps(metrics.fps ?? metrics.rvfcFps)}  E2E ${formatMs(metrics.e2eP50Ms)}  RTT ${formatMs(metrics.rttMs)}`,
-        `DEC ${formatMs(metrics.decodeMs)}  JB ${formatMs(metrics.jbDelayMs)}  DROP ${metrics.framesDropped ?? 0}`,
-        formatDcAudioLine(metrics) ?? formatWebRtcAudioLine(metrics)
-    ].filter((line): line is string => line !== null);
-
     return Object.freeze({
-        badges: withMediaBadges(['WEBRTC', 'VIDEO'], metrics),
-        lines: Object.freeze(lines),
+        badges: withMediaBadges(['WEBRTC', 'VIDEO'], metrics, captureStrategy),
+        lines: compactStrings([
+            `FPS ${formatFps(metrics.fps ?? metrics.rvfcFps)}  E2E ${formatMs(metrics.e2eP50Ms)}  RTT ${formatMs(metrics.rttMs)}`,
+            `DEC ${formatMs(metrics.decodeMs)}  JB ${formatMs(metrics.jbDelayMs)}  DROP ${metrics.framesDropped ?? 0}`,
+            formatDcAudioLine(metrics) ?? formatWebRtcAudioLine(metrics)
+        ]),
         phase,
         title: OVERLAY_TITLE
     });
@@ -356,12 +397,14 @@ function buildWebRtcViewModel(
  * @param mode - Requested overlay display mode.
  * @param snapshot - Latest stream metrics snapshot.
  * @param elapsedSinceRenderMs - Milliseconds since first frame rendered, or null.
+ * @param captureStrategy - Optional capture strategy from Satellite.
  * @returns Deeply frozen OverlayViewModel.
  */
 export function buildOverlayViewModel(
     mode: StreamOverlayMode,
     snapshot: OverlayMetricsSnapshot,
-    elapsedSinceRenderMs: number | null
+    elapsedSinceRenderMs: number | null,
+    captureStrategy: CaptureStrategy | null = null
 ): OverlayViewModel {
     const phase = computeOverlayPhase(mode, elapsedSinceRenderMs);
     const { metrics } = snapshot;
@@ -371,10 +414,10 @@ export function buildOverlayViewModel(
     }
 
     if (metrics === null) {
-        return buildPendingViewModel(snapshot, phase);
+        return buildPendingViewModel(snapshot, phase, captureStrategy);
     }
 
     return isWebCodecsDcMetrics(metrics)
-        ? buildDcViewModel(metrics, phase)
-        : buildWebRtcViewModel(metrics, phase);
+        ? buildDcViewModel(metrics, phase, captureStrategy)
+        : buildWebRtcViewModel(metrics, phase, captureStrategy);
 }

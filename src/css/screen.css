@@ -65,13 +65,13 @@ body {
     display: flex;
     flex-direction: column;
     gap: 0.7vh;
-    left: 3vw;
-    max-width: 94vw;
+    left: 5vw;
+    max-width: 90vw;
     opacity: 1;
     padding: 1.2vh 1.6vw;
     pointer-events: none;
     position: fixed;
-    top: 3vh;
+    top: 5vh;
     transition: opacity 1.2s ease-out;
     z-index: 3;
 }

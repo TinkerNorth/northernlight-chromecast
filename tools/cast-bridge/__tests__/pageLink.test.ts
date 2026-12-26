@@ -5,6 +5,30 @@ import { LINK_SCRIPT, parsePageMessage } from '../pageLink.ts';
 
 const SEED = 0x70_61_67_65;
 
+const PEER_LISTENERS: (() => void)[] = [];
+let peerStatsCalls = 0;
+
+/** Minimal RTCPeerConnection stand-in for testing LINK_SCRIPT peer cleanup. */
+class FakeLinkPeerConnection {
+    public connectionState = 'connected';
+
+    public addEventListener(event: string, fn: () => void): void {
+        if (event === 'connectionstatechange') {
+            PEER_LISTENERS.push(fn);
+        }
+    }
+
+    public close(): void {
+        this.connectionState = 'closed';
+    }
+
+    public async getStats(): Promise<Map<string, unknown>> {
+        peerStatsCalls += 1;
+
+        return Promise.resolve(new Map<string, unknown>());
+    }
+}
+
 const VALID: readonly unknown[] = [
     { namespaces: ['urn:x-cast:a'], type: 'started' },
     { namespace: 'n', senderId: null, text: '{}', type: 'send' },
@@ -162,5 +186,64 @@ describe('page link', () => {
             ['senderdisconnected', { reason: 'unknown', senderId: 'c' }],
             ['b']
         ]);
+    });
+
+    test('drops closed RTCPeerConnections on close() and connectionstatechange so peers never leak', async () => {
+        PEER_LISTENERS.length = 0;
+        peerStatsCalls = 0;
+
+        const sent: string[] = [];
+        const link: {
+            onmessage?: (event: { readonly data: string }) => void;
+            readyState: number;
+            send: (text: string) => void;
+        } = {
+            readyState: 1,
+            send: (text: string): void => {
+                sent.push(text);
+            }
+        };
+        const sandbox = {
+            document: { querySelector: (): null => null },
+            setTimeout: (fn: () => void): void => {
+                fn();
+            },
+            WebSocket: Object.assign(
+                function WebSocket(): unknown {
+                    return link;
+                },
+                { OPEN: 1 }
+            ),
+            window: {
+                __testCast: {
+                    deliver: (): void => undefined,
+                    emit: (): void => undefined,
+                    observe: (): void => undefined,
+                    setSenders: (): void => undefined
+                },
+                RTCPeerConnection: FakeLinkPeerConnection
+            }
+        };
+
+        runInNewContext(LINK_SCRIPT, sandbox);
+
+        const WrappedPc = sandbox.window.RTCPeerConnection;
+        const pcByClose = new WrappedPc();
+        const pcByEvent = new WrappedPc();
+
+        pcByClose.close();
+        pcByEvent.connectionState = 'closed';
+        PEER_LISTENERS[1]?.();
+
+        link.onmessage?.({ data: JSON.stringify({ id: 7, type: 'media' }) });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(peerStatsCalls).toBe(0);
+        expect(sent.map((text): unknown => JSON.parse(text))).toContainEqual({
+            id: 7,
+            media: { audio: null, video: null },
+            type: 'media'
+        });
     });
 });

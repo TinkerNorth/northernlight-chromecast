@@ -1,4 +1,5 @@
 import type {
+    CaptureStrategy,
     IncomingCommand,
     OutgoingMessage,
     StreamFailure,
@@ -33,6 +34,7 @@ export interface ProbeWaiter {
 }
 
 export interface StreamSessionState {
+    readonly captureStrategy: CaptureStrategy | null;
     readonly generation: number;
     readonly mode: StreamMode;
     readonly overlay: StreamOverlayMode;
@@ -202,6 +204,7 @@ export type ReceiverStreamEffect =
           readonly videoSyncDelayMs: number;
       }
     | {
+          readonly captureStrategy: CaptureStrategy | null;
           readonly generation: number;
           readonly mode: Exclude<StreamOverlayMode, 'off'>;
           readonly type: 'StartOverlay';

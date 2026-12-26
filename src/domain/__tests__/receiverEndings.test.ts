@@ -27,6 +27,21 @@ const STOP: ReceiverEvent = received('s1', {
     requestId: null,
     type: 'STOP'
 });
+const STOP_APP_EXITED: ReceiverEvent = received('s1', {
+    reason: 'appExited',
+    requestId: null,
+    type: 'STOP'
+});
+const STOP_CLOSED: ReceiverEvent = received('s1', {
+    reason: 'closed',
+    requestId: null,
+    type: 'STOP'
+});
+const STOP_STOPPED: ReceiverEvent = received('s1', {
+    reason: 'stopped',
+    requestId: null,
+    type: 'STOP'
+});
 const STOP_FAILED: ReceiverEvent = received('s1', {
     reason: 'failed',
     requestId: null,
@@ -187,6 +202,9 @@ describe('receiver machine: a clean ending closes at once', () => {
     test.each([
         ['STREAM_STOP', STREAM_STOP],
         ['STOP', STOP],
+        ['STOP appExited', STOP_APP_EXITED],
+        ['STOP closed', STOP_CLOSED],
+        ['STOP stopped', STOP_STOPPED],
         ['a disconnect on purpose', ownerLeaves('requested', 1)]
     ] as const)(
         '%s of the owner closes the receiver, whoever else is connected',

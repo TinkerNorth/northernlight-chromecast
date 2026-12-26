@@ -33,6 +33,8 @@ function isAbortError(error: unknown): boolean {
     );
 }
 
+const EMPTY_ARGS: readonly unknown[] = Object.freeze([]);
+
 /**
  * Wrap an HTMLVideoElement in a Chrome 90 safe StreamVideoHandle that
  * feature-detects requestVideoFrameCallback and getVideoPlaybackQuality.
@@ -44,29 +46,27 @@ function wrapVideoElement(
     video: HTMLVideoElement,
     unmount: () => void
 ): StreamVideoHandle {
-    const readRvfc = (): unknown =>
-        Reflect.get(video, 'requestVideoFrameCallback');
-    const readCancelRvfc = (): unknown =>
-        Reflect.get(video, 'cancelVideoFrameCallback');
-    const readQualityFn = (): unknown =>
-        Reflect.get(video, 'getVideoPlaybackQuality');
+    const rvfcArgs: [
+        ((now: number, metadata: VideoFrameMetadataLike) => void) | undefined
+    ] = [undefined];
+    const read = (name: string): unknown => Reflect.get(video, name);
 
     return Object.freeze({
         cancelVideoFrameCallback: (handle: number): void => {
-            const cancel = readCancelRvfc();
+            const cancel = read('cancelVideoFrameCallback');
 
             if (typeof cancel === 'function') {
                 Reflect.apply(cancel, video, [handle]);
             }
         },
         getPlaybackQuality: (): VideoPlaybackQualityLike | null => {
-            const getter = readQualityFn();
+            const getter = read('getVideoPlaybackQuality');
 
             if (typeof getter !== 'function') {
                 return null;
             }
 
-            const quality: unknown = Reflect.apply(getter, video, []);
+            const quality: unknown = Reflect.apply(getter, video, EMPTY_ARGS);
 
             if (typeof quality !== 'object' || quality === null) {
                 return null;
@@ -84,7 +84,8 @@ function wrapVideoElement(
                 totalVideoFrames: total
             });
         },
-        hasRvfc: (): boolean => typeof readRvfc() === 'function',
+        hasRvfc: (): boolean =>
+            typeof read('requestVideoFrameCallback') === 'function',
         onFirstPicture: (listener: () => void): void => {
             video.addEventListener('loadeddata', listener, { once: true });
         },
@@ -103,13 +104,17 @@ function wrapVideoElement(
         requestVideoFrameCallback: (
             onFrame: (now: number, metadata: VideoFrameMetadataLike) => void
         ): number => {
-            const request = readRvfc();
+            const request = read('requestVideoFrameCallback');
 
             if (typeof request !== 'function') {
                 return 0;
             }
 
-            const handle: unknown = Reflect.apply(request, video, [onFrame]);
+            rvfcArgs[0] = onFrame;
+
+            const handle: unknown = Reflect.apply(request, video, rvfcArgs);
+
+            rvfcArgs[0] = undefined;
 
             return typeof handle === 'number' ? handle : 0;
         },

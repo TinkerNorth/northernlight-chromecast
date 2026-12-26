@@ -1,12 +1,11 @@
 import { expectDefined } from '../domain/report';
-import type {
-    DcContext,
-    DcState,
-    InFlightDecodeMeta
+import {
+    MAX_DELAYED_VIDEO_FRAMES,
+    type DcContext,
+    type DcState,
+    type DelayedFrameRing
 } from './webcodecsDcContext';
 import type { StreamVideoFrameLike } from './types';
-
-const MAX_DELAYED_VIDEO_FRAMES = 32;
 
 /**
  * Report the first picture once it is on the screen.
@@ -28,12 +27,12 @@ function reportFirstPicture(ctx: DcContext): void {
  * frame as dropped instead of escaping into the decoder output or rAF loop.
  * @param ctx - Session context.
  * @param frame - Decoded VideoFrame (ownership is taken).
- * @param meta - In-flight decode metadata, when tracked.
+ * @param hostDrawMs - Host draw timestamp in ms, or NaN when untracked.
  */
 export function renderAndClose(
     ctx: DcContext,
     frame: StreamVideoFrameLike,
-    meta: InFlightDecodeMeta | undefined
+    hostDrawMs: number
 ): void {
     const drawStartMs = ctx.scope.performance.now();
 
@@ -52,25 +51,92 @@ export function renderAndClose(
     reportFirstPicture(ctx);
     ctx.drawWindow.push(drawEndMs - drawStartMs);
 
-    if (meta !== undefined) {
-        const expectedClientDrawMs = ctx.clockSync.hostToClientMs(
-            meta.hostDrawMs
-        );
+    const expectedClientDrawMs = ctx.clockSync.hostToClientMs(hostDrawMs);
 
-        if (expectedClientDrawMs !== null) {
-            ctx.presentE2eWindow.push(drawEndMs - expectedClientDrawMs);
-        }
+    if (expectedClientDrawMs !== null) {
+        ctx.presentE2eWindow.push(drawEndMs - expectedClientDrawMs);
     }
 }
 
 /**
- * Close and forget every frame waiting in the A/V sync delay FIFO.
- * @param ctx - Session context.
+ * Create a bounded circular ring for A/V sync delayed video frames, storing
+ * frame references and timing arrays in closure-scoped buffers without
+ * per-frame closures or array shifts.
+ * @param onPresent - Sink presenting the newest due frame.
+ * @returns Frozen DelayedFrameRing.
  */
-export function clearDelayedFrames(ctx: DcContext): void {
-    for (const entry of ctx.delayedFrames.splice(0)) {
-        entry.frame.close();
-    }
+export function createDelayedFrameRing(
+    onPresent: (frame: StreamVideoFrameLike, hostDrawMs: number) => void
+): DelayedFrameRing {
+    const cap = MAX_DELAYED_VIDEO_FRAMES;
+    const frames = new Array<StreamVideoFrameLike | undefined>(cap);
+    const hostDraw = new Float64Array(cap);
+    const targets = new Float64Array(cap);
+    let count = 0;
+    let head = 0;
+
+    const takeFrame = (slot: number): StreamVideoFrameLike => {
+        const frame = expectDefined(frames[slot], 'frame');
+
+        frames[slot] = undefined;
+
+        return frame;
+    };
+
+    return Object.freeze({
+        clear: (): void => {
+            while (count > 0) {
+                takeFrame(head).close();
+                head = (head + 1) % cap;
+                count -= 1;
+            }
+        },
+        drain: (nowMs: number): number => {
+            let dropped = 0;
+            let frame: StreamVideoFrameLike | null = null;
+            let host = Number.NaN;
+
+            while (count > 0 && expectDefined(targets[head], 't') <= nowMs) {
+                if (frame !== null) {
+                    frame.close();
+                    dropped += 1;
+                }
+
+                frame = takeFrame(head);
+                host = expectDefined(hostDraw[head], 'h');
+                head = (head + 1) % cap;
+                count -= 1;
+            }
+
+            if (frame !== null) {
+                onPresent(frame, host);
+            }
+
+            return dropped;
+        },
+        push: (
+            frame: StreamVideoFrameLike,
+            hostDrawMs: number,
+            targetPresentMs: number
+        ): boolean => {
+            const full = count >= cap;
+            const slot = (head + count) % cap;
+
+            if (full) {
+                takeFrame(head).close();
+                head = (head + 1) % cap;
+            } else {
+                count += 1;
+            }
+
+            frames[slot] = frame;
+            hostDraw[slot] = hostDrawMs;
+            targets[slot] = targetPresentMs;
+
+            return full;
+        },
+        size: (): number => count
+    });
 }
 
 /**
@@ -78,9 +144,10 @@ export function clearDelayedFrames(ctx: DcContext): void {
  * @param state - Mutable session state.
  */
 export function closePendingRaf(state: DcState): void {
-    if (state.pendingRafEntry !== null) {
-        state.pendingRafEntry.frame.close();
-        state.pendingRafEntry = null;
+    if (state.pendingRafFrame !== null) {
+        state.pendingRafFrame.close();
+        state.pendingRafFrame = null;
+        state.pendingRafHostDrawMs = Number.NaN;
     }
 }
 
@@ -89,94 +156,58 @@ export function closePendingRaf(state: DcState): void {
  * frame with latest-frame-wins semantics (raf mode).
  * @param ctx - Session context.
  * @param frame - Decoded VideoFrame (ownership is taken).
- * @param meta - In-flight decode metadata, when tracked.
+ * @param hostDrawMs - Host draw timestamp in ms, or NaN when untracked.
  */
 export function presentFrame(
     ctx: DcContext,
     frame: StreamVideoFrameLike,
-    meta: InFlightDecodeMeta | undefined
+    hostDrawMs: number
 ): void {
     if (ctx.request.present === 'immediate') {
-        renderAndClose(ctx, frame, meta);
+        renderAndClose(ctx, frame, hostDrawMs);
 
         return;
     }
 
-    if (ctx.state.pendingRafEntry !== null) {
-        ctx.state.pendingRafEntry.frame.close();
+    if (ctx.state.pendingRafFrame !== null) {
+        ctx.state.pendingRafFrame.close();
         ctx.state.framesDropped += 1;
     }
 
-    ctx.state.pendingRafEntry = { frame, meta };
+    ctx.state.pendingRafFrame = frame;
+    ctx.state.pendingRafHostDrawMs = hostDrawMs;
 }
 
 /**
- * Present the latest due frame from the delay FIFO, closing older due frames
- * as superseded drops.
- * @param ctx - Session context.
- * @param nowMs - Current client time.
- */
-export function drainDelayedFrames(ctx: DcContext, nowMs: number): void {
-    const firstPending = ctx.delayedFrames.findIndex(
-        (entry) => entry.targetPresentMs > nowMs
-    );
-    const dueCount =
-        firstPending === -1 ? ctx.delayedFrames.length : firstPending;
-
-    if (dueCount === 0) {
-        return;
-    }
-
-    const ready = ctx.delayedFrames.splice(0, dueCount);
-    const latest = expectDefined(ready.pop(), 'ready video frame');
-
-    for (const superseded of ready) {
-        superseded.frame.close();
-        ctx.state.framesDropped += 1;
-    }
-
-    presentFrame(ctx, latest.frame, latest.meta);
-}
-
-/**
- * Route a freshly decoded frame either into the bounded A/V sync delay FIFO
+ * Route a freshly decoded frame either into the bounded A/V sync delay ring
  * or straight to presentation when no delay applies or it is already due.
  * @param ctx - Session context.
  * @param frame - Decoded VideoFrame (ownership is taken).
- * @param meta - In-flight decode metadata, when tracked.
+ * @param hostDrawMs - Host draw timestamp in ms, or NaN when untracked.
  * @param decodeDoneMs - Client time the decoder emitted the frame.
  */
 export function scheduleDecodedFrame(
     ctx: DcContext,
     frame: StreamVideoFrameLike,
-    meta: InFlightDecodeMeta | undefined,
+    hostDrawMs: number,
     decodeDoneMs: number
 ): void {
     const delayMs = ctx.state.videoSyncDelayMs;
 
     if (delayMs > 0) {
-        const clientDrawMs =
-            meta === undefined
-                ? null
-                : ctx.clockSync.hostToClientMs(meta.hostDrawMs);
+        const clientDrawMs = ctx.clockSync.hostToClientMs(hostDrawMs);
         const targetPresentMs = (clientDrawMs ?? decodeDoneMs) + delayMs;
 
         if (targetPresentMs > decodeDoneMs) {
-            if (ctx.delayedFrames.length >= MAX_DELAYED_VIDEO_FRAMES) {
-                expectDefined(
-                    ctx.delayedFrames.shift(),
-                    'oldest delayed frame'
-                ).frame.close();
+            if (ctx.delayedFrames.push(frame, hostDrawMs, targetPresentMs)) {
                 ctx.state.framesDropped += 1;
             }
-
-            ctx.delayedFrames.push({ frame, meta, targetPresentMs });
 
             return;
         }
     }
 
-    presentFrame(ctx, frame, meta);
+    presentFrame(ctx, frame, hostDrawMs);
 }
 
 /**
@@ -185,22 +216,26 @@ export function scheduleDecodedFrame(
  * @param ctx - Session context.
  */
 export function presentOnAnimationFrame(ctx: DcContext): void {
-    if (ctx.delayedFrames.length > 0) {
-        drainDelayedFrames(ctx, ctx.scope.performance.now());
+    if (ctx.delayedFrames.size() > 0) {
+        ctx.state.framesDropped += ctx.delayedFrames.drain(
+            ctx.scope.performance.now()
+        );
     }
 
-    if (ctx.request.present === 'raf' && ctx.state.pendingRafEntry !== null) {
-        const entry = ctx.state.pendingRafEntry;
+    if (ctx.request.present === 'raf' && ctx.state.pendingRafFrame !== null) {
+        const frame = ctx.state.pendingRafFrame;
+        const hostDrawMs = ctx.state.pendingRafHostDrawMs;
 
-        ctx.state.pendingRafEntry = null;
-        renderAndClose(ctx, entry.frame, entry.meta);
+        ctx.state.pendingRafFrame = null;
+        ctx.state.pendingRafHostDrawMs = Number.NaN;
+        renderAndClose(ctx, frame, hostDrawMs);
     }
 
     reportFirstPicture(ctx);
 }
 
 /**
- * Apply a live A/V sync delay change; dialling to 0 flushes the FIFO to its
+ * Apply a live A/V sync delay change; dialling to 0 flushes the ring to its
  * latest frame immediately and closes the older ones as drops.
  * @param ctx - Session context.
  * @param nextDelayMs - New video sync delay in milliseconds.
@@ -212,17 +247,9 @@ export function applySyncDelay(ctx: DcContext, nextDelayMs: number): void {
 
     ctx.state.videoSyncDelayMs = nextDelayMs;
 
-    if (nextDelayMs === 0 && ctx.delayedFrames.length > 0) {
-        const latest = expectDefined(
-            ctx.delayedFrames.pop(),
-            'latest delayed frame'
+    if (nextDelayMs === 0) {
+        ctx.state.framesDropped += ctx.delayedFrames.drain(
+            Number.POSITIVE_INFINITY
         );
-
-        for (const stale of ctx.delayedFrames.splice(0)) {
-            stale.frame.close();
-            ctx.state.framesDropped += 1;
-        }
-
-        presentFrame(ctx, latest.frame, latest.meta);
     }
 }

@@ -71,7 +71,9 @@ describe('createReceiver status broadcasts', () => {
             protocol: 1,
             requestId: null,
             stream: {
+                captureStrategy: null,
                 mode: 'webcodecs-dc',
+                overlayMode: 'off',
                 sessionId: 's-1',
                 stage: 'starting'
             },

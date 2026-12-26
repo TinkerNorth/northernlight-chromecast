@@ -1,20 +1,30 @@
+import { bytesEqual } from '../domain/bytes';
 import type { ClockSyncTracker } from '../domain/dhpp';
 import { DHWA_FLAG, lookupDhwaCodec, type DhwaPacket } from '../domain/dhwa';
 import {
     createMonotonicTimestampAnchor,
     type MonotonicTimestampAnchor
 } from '../domain/monotonicTimestamp';
-import { describeError, expectDefined } from '../domain/report';
-import { createSampleWindow, type SampleWindow } from '../domain/rollingStats';
+import { describeError } from '../domain/report';
+import {
+    createInFlightDecodeRing,
+    createSampleWindow,
+    type InFlightDecodeRing,
+    type SampleWindow
+} from '../domain/rollingStats';
 import { serialDistance } from '../domain/serialNumber';
 import {
     buildAudioDecoderConfig,
     defaultFrameStepUs,
-    descriptionEquals,
     OPUS_DEFAULT_FRAME_STEP_US,
     resolveAudioDescription,
     type ExplicitAudioDescription
 } from './audioDecoderConfig';
+import {
+    closeDecoderSafely,
+    forgiveDecoder,
+    recordDecodeTiming
+} from './webcodecsDcContext';
 import type {
     StreamAudioDataLike,
     StreamAudioDecoderLike,
@@ -24,18 +34,11 @@ import type {
     StreamScope
 } from './types';
 
-const AUDIO_DECODER_HEALTHY_AFTER_MS = 10_000;
 const AUDIO_METRIC_WINDOW_SIZE = 256;
 const MAX_AUDIO_ARRIVAL_AGE_MS = 120;
 const MAX_AUDIO_DECODER_RECOVERIES = 5;
 const MAX_IN_FLIGHT_AUDIO_DECODE = 120;
 const MAX_PENDING_AUDIO_DURING_CONFIG = 2;
-
-interface InFlightAudioMeta {
-    readonly arrivalMs: number;
-    readonly decodeStartMs: number;
-    readonly hostCaptureMs: number;
-}
 
 interface PendingAudioPacket {
     readonly arrivalMs: number;
@@ -67,7 +70,7 @@ export interface AudioPipelineCore {
     readonly arrivalE2eWindow: SampleWindow;
     readonly clockSync: ClockSyncTracker;
     readonly decodeWindow: SampleWindow;
-    readonly inFlightDecode: Map<number, InFlightAudioMeta>;
+    readonly inFlightDecode: InFlightDecodeRing;
     readonly pendingDuringConfig: PendingAudioPacket[];
     readonly scope: StreamScope;
     readonly sink: StreamAudioSink;
@@ -117,20 +120,6 @@ function spawnAudioDecoder(
 }
 
 /**
- * Close an AudioDecoder unless it is already closed, ignoring close races.
- * @param decoder - Decoder to close.
- */
-function closeAudioDecoderSafely(decoder: StreamAudioDecoderLike): void {
-    try {
-        if (decoder.state !== 'closed') {
-            decoder.close();
-        }
-    } catch {
-        // Ignore close races during recovery or shutdown.
-    }
-}
-
-/**
  * Create the complete audio pipeline runtime and construct its initial
  * AudioDecoder, destroying the sink when construction throws.
  * @param scope - Injected browser scope.
@@ -172,7 +161,7 @@ export function createAudioPipelineRuntime(
         decoderCtor,
         decoderEvents: events,
         decodeWindow: createSampleWindow(AUDIO_METRIC_WINDOW_SIZE),
-        inFlightDecode: new Map<number, InFlightAudioMeta>(),
+        inFlightDecode: createInFlightDecodeRing(MAX_IN_FLIGHT_AUDIO_DECODE),
         pendingDuringConfig: [],
         scope,
         sink,
@@ -200,56 +189,6 @@ export function createAudioPipelineRuntime(
     };
 
     return rt;
-}
-
-/**
- * Remove and return the in-flight metadata for a decoded timestamp, falling
- * back to the oldest in-flight entry when the decoder shifted the timestamp.
- * @param inFlight - In-flight decode metadata keyed by chunk timestamp.
- * @param timestamp - Decoded AudioData timestamp in microseconds.
- * @returns Matched metadata, or undefined when nothing is in flight.
- */
-function takeInFlightMeta(
-    inFlight: Map<number, InFlightAudioMeta>,
-    timestamp: number
-): InFlightAudioMeta | undefined {
-    const meta = inFlight.get(timestamp);
-
-    if (meta !== undefined) {
-        inFlight.delete(timestamp);
-
-        return meta;
-    }
-
-    const oldest = inFlight.entries().next();
-
-    if (oldest.done === true) {
-        return undefined;
-    }
-
-    const [oldestKey, oldestMeta] = oldest.value;
-
-    inFlight.delete(oldestKey);
-
-    return oldestMeta;
-}
-
-/**
- * Forget earlier audio decoder errors once the decoder has worked without
- * errors for AUDIO_DECODER_HEALTHY_AFTER_MS.
- * @param state - Audio pipeline state.
- * @param nowMs - Client time an audio frame was decoded.
- */
-function forgiveAudioDecoder(state: AudioPipelineState, nowMs: number): void {
-    if (state.decoderRecoveries === 0) {
-        return;
-    }
-
-    state.decoderHealthySinceMs ??= nowMs;
-
-    if (nowMs - state.decoderHealthySinceMs >= AUDIO_DECODER_HEALTHY_AFTER_MS) {
-        state.decoderRecoveries = 0;
-    }
 }
 
 /**
@@ -281,7 +220,7 @@ function handleAudioDecoderError(
     state.configuredDescription = null;
     state.needsKeyFrame = true;
     rt.timestampAnchor.reset();
-    closeAudioDecoderSafely(instance);
+    closeDecoderSafely(instance);
     state.decoderHealthySinceMs = null;
     state.decoderRecoveries += 1;
     state.audioError = describeError(error);
@@ -297,28 +236,6 @@ function handleAudioDecoderError(
     } catch (spawnError) {
         state.decoderFailed = true;
         state.audioError = describeError(spawnError);
-    }
-}
-
-/**
- * Push decode latency and arrival E2E samples for a decoded frame.
- * @param core - Audio pipeline core.
- * @param meta - In-flight metadata captured at submit time.
- * @param decodeDoneMs - Decoder output timestamp in client milliseconds.
- */
-function recordDecodeTiming(
-    core: AudioPipelineCore,
-    meta: InFlightAudioMeta,
-    decodeDoneMs: number
-): void {
-    core.decodeWindow.push(decodeDoneMs - meta.decodeStartMs);
-
-    const expectedClientCaptureMs = core.clockSync.hostToClientMs(
-        meta.hostCaptureMs
-    );
-
-    if (expectedClientCaptureMs !== null) {
-        core.arrivalE2eWindow.push(meta.arrivalMs - expectedClientCaptureMs);
     }
 }
 
@@ -343,16 +260,16 @@ function handleDecodedAudio(
             return;
         }
 
-        const meta = takeInFlightMeta(rt.inFlightDecode, audioData.timestamp);
+        const meta = rt.inFlightDecode.take(audioData.timestamp, true);
 
         if (Number.isFinite(audioData.duration) && audioData.duration > 0) {
             state.observedFrameStepUs = audioData.duration;
         }
 
         state.framesDecoded += 1;
-        forgiveAudioDecoder(state, decodeDoneMs);
+        forgiveDecoder(state, decodeDoneMs);
 
-        if (meta !== undefined) {
+        if (meta !== null) {
             recordDecodeTiming(rt, meta, decodeDoneMs);
         }
 
@@ -395,30 +312,6 @@ function shouldDropBeforeDecode(
 }
 
 /**
- * Record in-flight metadata for a submitted chunk, evicting the oldest entry
- * once the in-flight cap is exceeded.
- * @param core - Audio pipeline core.
- * @param timestampUs - Chunk timestamp in microseconds.
- * @param meta - Metadata to record.
- */
-function trackInFlight(
-    core: AudioPipelineCore,
-    timestampUs: number,
-    meta: InFlightAudioMeta
-): void {
-    core.inFlightDecode.set(timestampUs, meta);
-
-    if (core.inFlightDecode.size > MAX_IN_FLIGHT_AUDIO_DECODE) {
-        const oldest = expectDefined(
-            core.inFlightDecode.keys().next().value,
-            'oldest audio decode key'
-        );
-
-        core.inFlightDecode.delete(oldest);
-    }
-}
-
-/**
  * Submit one packet to the configured decoder with a monotonic timestamp,
  * key-frame-first chunk typing and in-flight timing metadata.
  * @param rt - Audio pipeline runtime.
@@ -449,11 +342,12 @@ export function submitAudioPacket(
     );
 
     state.lastSubmittedFrameId = packet.frameId;
-    trackInFlight(rt, timestampUs, {
+    rt.inFlightDecode.push(
+        timestampUs,
         arrivalMs,
-        decodeStartMs: rt.scope.performance.now(),
-        hostCaptureMs: packet.hostCaptureMs
-    });
+        rt.scope.performance.now(),
+        packet.hostCaptureMs
+    );
 
     const chunkType: 'delta' | 'key' =
         state.needsKeyFrame || (packet.flags & DHWA_FLAG.KEY) !== 0
@@ -470,7 +364,7 @@ export function submitAudioPacket(
         rt.decoder.decode(chunk);
         state.needsKeyFrame = false;
     } catch (error) {
-        rt.inFlightDecode.delete(timestampUs);
+        rt.inFlightDecode.take(timestampUs, false);
         state.framesDropped += 1;
         state.audioError = describeError(error);
     }
@@ -611,22 +505,29 @@ function recordExplicitDescription(
     state: AudioPipelineState,
     packet: DhwaPacket
 ): void {
-    const nextDesc = new Uint8Array(packet.payload);
+    const configured = state.configuredDescription;
+
+    if (
+        configured !== null &&
+        matchesConfigured(state, packet) &&
+        bytesEqual(configured, packet.payload)
+    ) {
+        state.explicitDescription = {
+            channels: packet.channels,
+            codec: packet.codec,
+            description: configured,
+            sampleRate: packet.sampleRate
+        };
+
+        return;
+    }
 
     state.explicitDescription = {
         channels: packet.channels,
         codec: packet.codec,
-        description: nextDesc,
+        description: new Uint8Array(packet.payload),
         sampleRate: packet.sampleRate
     };
-
-    if (
-        matchesConfigured(state, packet) &&
-        descriptionEquals(state.configuredDescription, nextDesc)
-    ) {
-        return;
-    }
-
     state.configuredCodec = 0;
 }
 
@@ -713,6 +614,6 @@ export function destroyAudioPipeline(rt: AudioPipelineRuntime): void {
     state.configGeneration += 1;
     rt.pendingDuringConfig.length = 0;
     rt.inFlightDecode.clear();
-    closeAudioDecoderSafely(rt.decoder);
+    closeDecoderSafely(rt.decoder);
     rt.sink.destroy();
 }

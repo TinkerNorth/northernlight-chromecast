@@ -80,6 +80,7 @@ describe('receiver machine: starting a stream', () => {
 
         expect(result.state.generation).toBe(1);
         expect(result.state.session).toEqual({
+            captureStrategy: null,
             generation: 1,
             mode: 'webcodecs-dc',
             overlay: 'off',
@@ -446,7 +447,178 @@ describe('receiver machine: a running stream', () => {
         expect(plain.effects).toEqual([{ timer: 'start', type: 'ClearTimer' }]);
         expect(pinned.effects).toEqual([
             { timer: 'start', type: 'ClearTimer' },
-            { generation: 1, mode: 'pinned', type: 'StartOverlay' }
+            {
+                captureStrategy: null,
+                generation: 1,
+                mode: 'pinned',
+                type: 'StartOverlay'
+            }
+        ]);
+    });
+
+    test('STREAM_OVERLAY toggles HUD live, is idempotent, respects starting stage and enforces ownership', () => {
+        const liveWithStrategy = run(readyState(), [
+            received('s1', {
+                ...START_COMMAND,
+                captureStrategy: 'virtual'
+            }),
+            { generation: 1, type: 'StreamRendering' }
+        ]).state;
+
+        const pinned = reduceReceiver(
+            liveWithStrategy,
+            received('s1', {
+                overlay: 'pinned',
+                requestId: 'ov-1',
+                type: 'STREAM_OVERLAY'
+            })
+        );
+
+        expect(pinned.state.session).toEqual({
+            captureStrategy: 'virtual',
+            generation: 1,
+            mode: 'webcodecs-dc',
+            overlay: 'pinned',
+            ownerId: 's1',
+            sessionId: 's-1',
+            stage: 'live'
+        });
+        expect(pinned.effects).toEqual([
+            {
+                captureStrategy: 'virtual',
+                generation: 1,
+                mode: 'pinned',
+                type: 'StartOverlay'
+            },
+            {
+                message: {
+                    requestId: 'ov-1',
+                    sessionId: 's-1',
+                    type: 'STREAM_ACK'
+                },
+                senderId: 's1',
+                type: 'Send'
+            }
+        ]);
+
+        // Idempotent same-mode toggle returns STREAM_ACK without restarting HUD.
+        const same = reduceReceiver(
+            pinned.state,
+            received('s1', {
+                overlay: 'pinned',
+                requestId: 'ov-same',
+                type: 'STREAM_OVERLAY'
+            })
+        );
+
+        expect(same.state).toBe(pinned.state);
+        expect(same.effects).toEqual([
+            {
+                message: {
+                    requestId: 'ov-same',
+                    sessionId: 's-1',
+                    type: 'STREAM_ACK'
+                },
+                senderId: 's1',
+                type: 'Send'
+            }
+        ]);
+
+        // Live toggle off stops HUD cleanly while keeping the stream live.
+        const off = reduceReceiver(
+            pinned.state,
+            received('s1', {
+                overlay: 'off',
+                requestId: 'ov-off',
+                type: 'STREAM_OVERLAY'
+            })
+        );
+
+        expect(off.state.session?.overlay).toBe('off');
+        expect(off.state.session?.stage).toBe('live');
+        expect(off.effects).toEqual([
+            { type: 'StopOverlay' },
+            {
+                message: {
+                    requestId: 'ov-off',
+                    sessionId: 's-1',
+                    type: 'STREAM_ACK'
+                },
+                senderId: 's1',
+                type: 'Send'
+            }
+        ]);
+
+        // Toggling while still starting updates session.overlay without starting HUD early.
+        const whileStarting = reduceReceiver(
+            startingState({ captureStrategy: 'mirror' }),
+            received('s1', {
+                overlay: 'pinned',
+                requestId: 'ov-start',
+                type: 'STREAM_OVERLAY'
+            })
+        );
+
+        expect(whileStarting.state.session?.overlay).toBe('pinned');
+        expect(whileStarting.effects).toEqual([
+            {
+                message: {
+                    requestId: 'ov-start',
+                    sessionId: 's-1',
+                    type: 'STREAM_ACK'
+                },
+                senderId: 's1',
+                type: 'Send'
+            }
+        ]);
+
+        const rendered = reduceReceiver(whileStarting.state, {
+            generation: 1,
+            type: 'StreamRendering'
+        });
+
+        expect(rendered.effects).toContainEqual({
+            captureStrategy: 'mirror',
+            generation: 1,
+            mode: 'pinned',
+            type: 'StartOverlay'
+        });
+
+        // Non-owner and inactive session are refused cleanly.
+        const nonOwner = reduceReceiver(
+            liveWithStrategy,
+            received('s2', {
+                overlay: 'pinned',
+                requestId: 'ov-no',
+                type: 'STREAM_OVERLAY'
+            })
+        );
+
+        expect(nonOwner.effects).toEqual([
+            refusal(
+                's2',
+                'ov-no',
+                'stream is owned by another sender',
+                'not-owner'
+            )
+        ]);
+
+        const inactive = reduceReceiver(
+            readyState(),
+            received('s1', {
+                overlay: 'pinned',
+                requestId: 'ov-idle',
+                type: 'STREAM_OVERLAY'
+            })
+        );
+
+        expect(inactive.effects).toEqual([
+            refusal(
+                's1',
+                'ov-idle',
+                'unknown or inactive stream session',
+                'inactive-session'
+            )
         ]);
     });
 

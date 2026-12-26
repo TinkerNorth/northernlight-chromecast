@@ -2,6 +2,7 @@ import { expectDefined } from '../domain/report';
 import { roundOrNull } from '../domain/rollingStats';
 import { isAudioContextCtor } from './guards';
 import type {
+    StreamAudioBufferLike,
     StreamAudioBufferSourceNodeLike,
     StreamAudioContextLike,
     StreamAudioDataCopyOptionsLike,
@@ -15,27 +16,61 @@ const WEBAUDIO_MAX_LEAD_SEC = 0.12;
 const WEBAUDIO_MIN_LEAD_SEC = 0.005;
 const WEBAUDIO_TARGET_LEAD_SEC = 0.025;
 
-interface WebAudioSinkState {
-    readonly activeSources: Set<StreamAudioBufferSourceNodeLike>;
-    configuredChannels: number;
-    readonly ctx: StreamAudioContextLike;
-    destroyed: boolean;
-    dropped: number;
-    nextPlayTime: number;
-    readonly planarCopyOptions: StreamAudioDataCopyOptionsLike[];
+interface AudioBufferPool {
+    readonly acquire: (
+        channels: number,
+        frames: number,
+        sampleRate: number
+    ) => StreamAudioBufferLike;
+    readonly clear: () => void;
+    readonly release: (buffer: StreamAudioBufferLike | null) => void;
 }
 
 /**
- * Resume a suspended AudioContext.
- * @param ctx - Web Audio context.
+ * Create a bounded single-format AudioBuffer free-list so steady-state Web
+ * Audio playback reuses buffers instead of allocating on every audio packet.
+ * @param ctx - Owning AudioContext.
+ * @returns Frozen AudioBufferPool.
  */
-async function resumeContext(ctx: StreamAudioContextLike): Promise<void> {
-    try {
-        await ctx.resume();
-    } catch {
-        // resume() rejects while autoplay is blocked or the context is
-        // closing; play() retries on the next frame while still suspended.
-    }
+function createAudioBufferPool(ctx: StreamAudioContextLike): AudioBufferPool {
+    const free: StreamAudioBufferLike[] = [];
+    let poolChannels = 0;
+    let poolFrames = 0;
+    let poolRate = 0;
+
+    return {
+        acquire: (
+            channels: number,
+            frames: number,
+            sampleRate: number
+        ): StreamAudioBufferLike => {
+            if (
+                poolChannels !== channels ||
+                poolFrames !== frames ||
+                poolRate !== sampleRate
+            ) {
+                free.length = 0;
+                poolChannels = channels;
+                poolFrames = frames;
+                poolRate = sampleRate;
+            }
+
+            return free.pop() ?? ctx.createBuffer(channels, frames, sampleRate);
+        },
+        clear: (): void => {
+            free.length = 0;
+        },
+        release: (buffer: StreamAudioBufferLike | null): void => {
+            if (
+                buffer?.numberOfChannels === poolChannels &&
+                buffer.length === poolFrames &&
+                buffer.sampleRate === poolRate &&
+                free.length < WEBAUDIO_MAX_ACTIVE_SOURCES
+            ) {
+                free.push(buffer);
+            }
+        }
+    };
 }
 
 /**
@@ -72,25 +107,6 @@ function releaseSource(source: StreamAudioBufferSourceNodeLike): void {
 }
 
 /**
- * Stop every scheduled source and close the AudioContext once.
- * @param state - Web Audio sink state.
- */
-function destroyWebAudioSink(state: WebAudioSinkState): void {
-    if (state.destroyed) {
-        return;
-    }
-
-    state.destroyed = true;
-
-    for (const source of [...state.activeSources]) {
-        releaseSource(source);
-    }
-
-    state.activeSources.clear();
-    void closeContext(state.ctx);
-}
-
-/**
  * Read the AudioContext output latency in milliseconds.
  * @param ctx - Web Audio context.
  * @returns Rounded latency in milliseconds, or null when unreported.
@@ -98,159 +114,67 @@ function destroyWebAudioSink(state: WebAudioSinkState): void {
 function readOutputLatencyMs(ctx: StreamAudioContextLike): number | null {
     const latencySec = ctx.outputLatency;
 
-    if (typeof latencySec !== 'number' || !Number.isFinite(latencySec)) {
-        return null;
-    }
-
-    return roundOrNull(latencySec * 1000, 3);
+    return typeof latencySec === 'number' && Number.isFinite(latencySec)
+        ? roundOrNull(latencySec * 1000, 3)
+        : null;
 }
 
 /**
- * Grow the f32-planar copy option table and clamp the destination channel
- * count when the incoming channel count changes.
- * @param state - Web Audio sink state.
+ * Clamp the AudioContext destination channel count and grow cached f32-planar
+ * copy options for the incoming channel count.
+ * @param ctx - Web Audio context.
+ * @param copyOptions - Mutable f32-planar copy option table.
  * @param channels - Incoming AudioData channel count.
  */
-function configureChannels(state: WebAudioSinkState, channels: number): void {
-    if (channels === state.configuredChannels) {
-        return;
-    }
-
-    state.configuredChannels = channels;
-
-    while (state.planarCopyOptions.length < channels) {
-        state.planarCopyOptions.push(
+function syncDestinationChannels(
+    ctx: StreamAudioContextLike,
+    copyOptions: StreamAudioDataCopyOptionsLike[],
+    channels: number
+): void {
+    while (copyOptions.length < channels) {
+        copyOptions.push(
             Object.freeze({
                 format: 'f32-planar',
-                planeIndex: state.planarCopyOptions.length
+                planeIndex: copyOptions.length
             })
         );
     }
 
     const targetChannels = Math.max(
         1,
-        Math.min(channels, state.ctx.destination.maxChannelCount)
+        Math.min(channels, ctx.destination.maxChannelCount)
     );
 
     try {
-        state.ctx.destination.channelCount = targetChannels;
+        ctx.destination.channelCount = targetChannels;
     } catch {
         // Ignore destination channelCount restrictions on constrained backends.
     }
 }
 
 /**
- * Reserve the next jitter-buffered start time, or drop the frame when the
- * schedule leads too far or too many sources are active.
- * @param state - Web Audio sink state.
- * @returns Start time in context seconds, or null when the frame is dropped.
+ * Resume a suspended AudioContext once, signalling completion in finally.
+ * @param ctx - Web Audio context.
+ * @param onDone - Callback invoked once resume() settles.
  */
-function reservePlayTime(state: WebAudioSinkState): number | null {
-    const now = state.ctx.currentTime;
-
-    if (
-        state.activeSources.size >= WEBAUDIO_MAX_ACTIVE_SOURCES ||
-        state.nextPlayTime > now + WEBAUDIO_MAX_LEAD_SEC
-    ) {
-        state.dropped += 1;
-        state.nextPlayTime = now + WEBAUDIO_TARGET_LEAD_SEC;
-
-        return null;
-    }
-
-    if (state.nextPlayTime < now + WEBAUDIO_MIN_LEAD_SEC) {
-        state.nextPlayTime = now + WEBAUDIO_TARGET_LEAD_SEC;
-    }
-
-    return state.nextPlayTime;
-}
-
-/**
- * Copy an AudioData frame into a buffer and schedule it at the reserved time.
- * @param state - Web Audio sink state.
- * @param audioData - Decoded AudioData with validated dimensions.
- * @param playAt - Reserved start time in context seconds.
- */
-function scheduleAudioData(
-    state: WebAudioSinkState,
-    audioData: StreamAudioDataLike,
-    playAt: number
-): void {
-    const { ctx } = state;
-    const channels = audioData.numberOfChannels;
-    const buffer = ctx.createBuffer(
-        channels,
-        audioData.numberOfFrames,
-        audioData.sampleRate
-    );
-
-    for (let ch = 0; ch < channels; ch += 1) {
-        audioData.copyTo(
-            buffer.getChannelData(ch),
-            expectDefined(state.planarCopyOptions[ch], 'planar copy options')
-        );
-    }
-
-    const source = ctx.createBufferSource();
-
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    state.activeSources.add(source);
-    source.onended = (): void => {
-        state.activeSources.delete(source);
-        source.onended = null;
-
-        try {
-            source.disconnect();
-        } catch {
-            // Ignore disconnect races after teardown.
-        }
-    };
-    source.start(playAt);
-    state.nextPlayTime = playAt + buffer.duration;
-}
-
-/**
- * Play one AudioData frame through the Web Audio graph.
- * @param state - Web Audio sink state.
- * @param audioData - Decoded AudioData (owned by the caller).
- */
-function playWebAudio(
-    state: WebAudioSinkState,
-    audioData: StreamAudioDataLike
-): void {
-    if (state.destroyed) {
-        return;
-    }
-
-    if (state.ctx.state === 'suspended') {
-        void resumeContext(state.ctx);
-    }
-
-    const channels = audioData.numberOfChannels;
-
-    if (
-        channels <= 0 ||
-        audioData.numberOfFrames <= 0 ||
-        audioData.sampleRate <= 0
-    ) {
-        state.dropped += 1;
-
-        return;
-    }
-
-    configureChannels(state, channels);
-
-    const playAt = reservePlayTime(state);
-
-    if (playAt !== null) {
-        scheduleAudioData(state, audioData, playAt);
+async function resumeContext(
+    ctx: StreamAudioContextLike,
+    onDone: () => void
+): Promise<void> {
+    try {
+        await ctx.resume();
+    } catch {
+        // resume() rejects while autoplay is blocked or closing; play()
+        // retries on the next frame while still suspended.
+    } finally {
+        onDone();
     }
 }
 
 /**
  * Create a Web Audio API AudioContext audio sink with bounded jitter
- * scheduling, f32-planar copyTo conversion and safe maxChannelCount clamping.
+ * scheduling, f32-planar copyTo conversion, pooled AudioBuffers and safe
+ * maxChannelCount clamping.
  * @param scope - Injected browser scope.
  * @returns Frozen StreamAudioSink backed by AudioContext.
  */
@@ -259,25 +183,120 @@ export function createWebAudioSink(scope: StreamScope): StreamAudioSink {
         throw new Error('AudioContext unavailable');
     }
 
-    const state: WebAudioSinkState = {
-        activeSources: new Set<StreamAudioBufferSourceNodeLike>(),
-        configuredChannels: 0,
-        ctx: new scope.AudioContext({ latencyHint: 'interactive' }),
-        destroyed: false,
-        dropped: 0,
-        nextPlayTime: 0,
-        planarCopyOptions: []
+    const ctx = new scope.AudioContext({ latencyHint: 'interactive' });
+    const active = new Set<StreamAudioBufferSourceNodeLike>();
+    const copyOptions: StreamAudioDataCopyOptionsLike[] = [];
+    const pool = createAudioBufferPool(ctx);
+    let configuredChannels = 0;
+    let destroyed = false;
+    let dropped = 0;
+    let nextPlayTime = 0;
+    let resuming = false;
+    const clearResuming = (): void => {
+        resuming = false;
+    };
+
+    /**
+     * Shared onended handler bound to this sink, receiving the ended source
+     * node as `this`.
+     */
+    function onSourceEnded(this: StreamAudioBufferSourceNodeLike): void {
+        active.delete(this);
+        this.onended = null;
+        pool.release(this.buffer);
+
+        try {
+            this.disconnect();
+        } catch {
+            // Ignore disconnect races after teardown.
+        }
+    }
+
+    const play = (audioData: StreamAudioDataLike): void => {
+        if (destroyed) {
+            return;
+        }
+
+        if (ctx.state === 'suspended' && !resuming) {
+            resuming = true;
+            void resumeContext(ctx, clearResuming);
+        }
+
+        const channels = audioData.numberOfChannels;
+
+        if (
+            channels <= 0 ||
+            audioData.numberOfFrames <= 0 ||
+            audioData.sampleRate <= 0
+        ) {
+            dropped += 1;
+
+            return;
+        }
+
+        if (channels !== configuredChannels) {
+            configuredChannels = channels;
+            syncDestinationChannels(ctx, copyOptions, channels);
+        }
+
+        const now = ctx.currentTime;
+
+        if (
+            active.size >= WEBAUDIO_MAX_ACTIVE_SOURCES ||
+            nextPlayTime > now + WEBAUDIO_MAX_LEAD_SEC
+        ) {
+            dropped += 1;
+            nextPlayTime = now + WEBAUDIO_TARGET_LEAD_SEC;
+
+            return;
+        }
+
+        if (nextPlayTime < now + WEBAUDIO_MIN_LEAD_SEC) {
+            nextPlayTime = now + WEBAUDIO_TARGET_LEAD_SEC;
+        }
+
+        const buffer = pool.acquire(
+            channels,
+            audioData.numberOfFrames,
+            audioData.sampleRate
+        );
+
+        for (let ch = 0; ch < channels; ch += 1) {
+            audioData.copyTo(
+                buffer.getChannelData(ch),
+                expectDefined(copyOptions[ch], 'copy')
+            );
+        }
+
+        const source = ctx.createBufferSource();
+
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        active.add(source);
+        source.onended = onSourceEnded;
+        source.start(nextPlayTime);
+        nextPlayTime += buffer.duration;
     };
 
     return Object.freeze({
         destroy: (): void => {
-            destroyWebAudioSink(state);
+            if (destroyed) {
+                return;
+            }
+
+            destroyed = true;
+            pool.clear();
+
+            for (const source of [...active]) {
+                releaseSource(source);
+            }
+
+            active.clear();
+            void closeContext(ctx);
         },
-        droppedCount: (): number => state.dropped,
+        droppedCount: (): number => dropped,
         mode: 'webaudio',
-        outputLatencyMs: (): number | null => readOutputLatencyMs(state.ctx),
-        play: (audioData: StreamAudioDataLike): void => {
-            playWebAudio(state, audioData);
-        }
+        outputLatencyMs: (): number | null => readOutputLatencyMs(ctx),
+        play
     });
 }

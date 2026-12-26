@@ -456,4 +456,54 @@ describe('buildOverlayViewModel', () => {
             title: 'Dish'
         });
     });
+
+    test('includes optional captureStrategy across pending, webcodecs-dc and webrtc-media views', () => {
+        expect(
+            buildOverlayViewModel(
+                'pinned',
+                { metrics: null, mode: 'webcodecs-dc', state: 'connecting' },
+                0,
+                'virtual'
+            ).badges
+        ).toEqual(['WC-DC', 'Virtual']);
+
+        expect(
+            buildOverlayViewModel(
+                'pinned',
+                {
+                    metrics: { ...BASE_WC_METRICS, codec: 'hevc_avcc' },
+                    mode: 'webcodecs-dc',
+                    state: 'connected'
+                },
+                0,
+                'virtual'
+            ).badges
+        ).toEqual(['WC-DC U', 'WEBGL2', 'HEVC \u00b7 Virtual', '4K']);
+
+        expect(
+            buildOverlayViewModel(
+                'pinned',
+                {
+                    metrics: { ...BASE_WC_METRICS, codec: null },
+                    mode: 'webcodecs-dc',
+                    state: 'connected'
+                },
+                0,
+                'mirror'
+            ).badges
+        ).toEqual(['WC-DC U', 'WEBGL2', 'Mirror', '4K']);
+
+        expect(
+            buildOverlayViewModel(
+                'pinned',
+                {
+                    metrics: BASE_WEBRTC_METRICS,
+                    mode: 'webrtc-media',
+                    state: 'connected'
+                },
+                0,
+                'mirror'
+            ).badges
+        ).toEqual(['WEBRTC', 'VIDEO', 'H264 \u00b7 Mirror', '1440p']);
+    });
 });

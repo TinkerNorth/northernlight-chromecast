@@ -34,7 +34,6 @@ import { createDcContext } from './webcodecsDcDecoder';
 import { readDcMetricsSnapshot } from './webcodecsDcMetrics';
 import {
     applySyncDelay,
-    clearDelayedFrames,
     closePendingRaf,
     presentOnAnimationFrame
 } from './webcodecsDcPresent';
@@ -185,8 +184,10 @@ function stopDcSession(ctx: DcContext, pc: StreamPeerConnectionLike): void {
         ctx.scope.clearInterval(id);
     }
 
-    clearDelayedFrames(ctx);
+    ctx.delayedFrames.clear();
     closePendingRaf(ctx.state);
+    ctx.pendingDuringConfig.length = 0;
+    ctx.inFlightDecode.clear();
     closeDataChannels(ctx.channels);
     closePeerConnection(pc);
     releaseDcContext(ctx);

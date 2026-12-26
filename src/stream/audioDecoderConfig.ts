@@ -26,29 +26,6 @@ export interface ResolvedAudioDescription {
 }
 
 /**
- * Compare an optional configured description against an incoming description.
- * @param configured - Currently configured description bytes, or null.
- * @param incoming - Newly received description bytes.
- * @returns True when configured is non-null and byte-identical to incoming.
- */
-export function descriptionEquals(
-    configured: Uint8Array | null,
-    incoming: Uint8Array
-): boolean {
-    if (configured?.byteLength !== incoming.byteLength) {
-        return false;
-    }
-
-    for (let index = 0; index < configured.byteLength; index += 1) {
-        if (configured[index] !== incoming[index]) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-/**
  * Compute an initial frame duration estimate in microseconds for a codec,
  * sample rate and leading packet payload before AudioData.duration is observed.
  * @param codec - Wire DHWA codec id.

@@ -115,7 +115,13 @@ describe('createReceiver streaming', () => {
             phase: 'streaming',
             protocol: 1,
             requestId: 'p1',
-            stream: { mode: 'webrtc-media', sessionId: 's-1', stage: 'live' },
+            stream: {
+                captureStrategy: null,
+                mode: 'webrtc-media',
+                overlayMode: 'off',
+                sessionId: 's-1',
+                stage: 'live'
+            },
             streamFailure: null,
             type: 'STATUS',
             version: '0.1.0'

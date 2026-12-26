@@ -108,9 +108,14 @@ function observeLink(ctx: DcContext): void {
         ctx.request.frameKeepalive ||
         state.owedReason !== null ||
         state.lastFrameId !== state.observedFrameId;
-    const hearsPongs = [...ctx.channels].some(
-        ({ label, readyState }) => label === 'clock' && readyState === 'open'
-    );
+    let hearsPongs = false;
+
+    for (const channel of ctx.channels) {
+        if (channel.label === 'clock' && channel.readyState === 'open') {
+            hearsPongs = true;
+            break;
+        }
+    }
 
     state.observedFrameId = state.lastFrameId;
 

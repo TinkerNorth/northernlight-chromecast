@@ -1,12 +1,14 @@
 import { describe, expect, test } from 'vitest';
 import {
     DISH_NAMESPACE,
+    isCaptureStrategy,
     isStreamOverlayMode,
     isWebCodecsAudioRenderMode,
     isWebCodecsRenderMode,
     isWebCodecsRenderRequest,
     parseCommand,
     type KeyframeReason,
+    type StopReason,
     type StreamKeyframeOutgoing
 } from '../protocol';
 
@@ -32,13 +34,20 @@ describe('isWebCodecsRenderMode and isWebCodecsRenderRequest', () => {
     });
 });
 
-describe('isStreamOverlayMode', () => {
+describe('isStreamOverlayMode and isCaptureStrategy', () => {
     test('recognizes off, intro and pinned and rejects others', () => {
         expect(isStreamOverlayMode('off')).toBe(true);
         expect(isStreamOverlayMode('intro')).toBe(true);
         expect(isStreamOverlayMode('pinned')).toBe(true);
         expect(isStreamOverlayMode('hud')).toBe(false);
         expect(isStreamOverlayMode(null)).toBe(false);
+    });
+
+    test('recognizes virtual and mirror capture strategies and rejects others', () => {
+        expect(isCaptureStrategy('virtual')).toBe(true);
+        expect(isCaptureStrategy('mirror')).toBe(true);
+        expect(isCaptureStrategy('display')).toBe(false);
+        expect(isCaptureStrategy(null)).toBe(false);
     });
 });
 
@@ -82,15 +91,22 @@ describe('KeyframeReason', () => {
 });
 
 describe('parseCommand', () => {
-    test('STOP takes the reason failed, and reads any other as none', () => {
-        const stop = (reason: 'failed' | null): unknown => ({
+    test('STOP takes known reasons and reads any other as none', () => {
+        const stop = (reason: StopReason | null): unknown => ({
             command: { reason, requestId: 'r', type: 'STOP' },
             ok: true
         });
 
-        expect(
-            parseCommand({ reason: 'failed', requestId: 'r', type: 'STOP' })
-        ).toEqual(stop('failed'));
+        for (const reason of [
+            'appExited',
+            'closed',
+            'failed',
+            'stopped'
+        ] as const) {
+            expect(
+                parseCommand({ reason, requestId: 'r', type: 'STOP' })
+            ).toEqual(stop(reason));
+        }
 
         for (const reason of [undefined, null, '', 'FAILED', 'tired', 7, {}]) {
             expect(
@@ -237,6 +253,7 @@ describe('parseCommand', () => {
             command: {
                 audio: false,
                 audioRender: 'auto',
+                captureStrategy: null,
                 dcAudio: false,
                 frameKeepalive: false,
                 hintMs: null,
@@ -261,6 +278,7 @@ describe('parseCommand', () => {
             parseCommand({
                 audio: true,
                 audioRender: 'webaudio',
+                captureStrategy: 'virtual',
                 dcAudio: true,
                 frameKeepalive: true,
                 hintMs: 0,
@@ -276,6 +294,7 @@ describe('parseCommand', () => {
             command: {
                 audio: true,
                 audioRender: 'webaudio',
+                captureStrategy: 'virtual',
                 dcAudio: true,
                 frameKeepalive: true,
                 hintMs: 0,
@@ -293,6 +312,7 @@ describe('parseCommand', () => {
 
         expect(
             parseCommand({
+                captureStrategy: 'mirror',
                 mode: 'webrtc-media',
                 render: 'video',
                 type: 'STREAM_START'
@@ -301,6 +321,7 @@ describe('parseCommand', () => {
             command: {
                 audio: false,
                 audioRender: 'auto',
+                captureStrategy: 'mirror',
                 dcAudio: false,
                 frameKeepalive: false,
                 hintMs: null,
@@ -320,6 +341,7 @@ describe('parseCommand', () => {
             parseCommand({
                 audio: null,
                 audioRender: null,
+                captureStrategy: null,
                 dcAudio: null,
                 frameKeepalive: null,
                 hintMs: null,
@@ -335,6 +357,7 @@ describe('parseCommand', () => {
             command: {
                 audio: false,
                 audioRender: 'auto',
+                captureStrategy: null,
                 dcAudio: false,
                 frameKeepalive: false,
                 hintMs: null,
@@ -370,6 +393,7 @@ describe('parseCommand', () => {
                 command: {
                     audio: false,
                     audioRender: 'mstg',
+                    captureStrategy: null,
                     dcAudio: false,
                     frameKeepalive: false,
                     hintMs: null,
@@ -543,6 +567,75 @@ describe('parseCommand', () => {
             ok: false,
             requestId: null
         });
+        expect(
+            parseCommand({
+                captureStrategy: 'invalid',
+                mode: 'webcodecs-dc',
+                requestId: 'cs1',
+                type: 'STREAM_START'
+            })
+        ).toEqual({
+            error: 'captureStrategy must be virtual or mirror',
+            ok: false,
+            requestId: 'cs1'
+        });
+    });
+
+    test('parses and validates STREAM_OVERLAY via overlay or overlayMode', () => {
+        for (const mode of ['off', 'intro', 'pinned'] as const) {
+            expect(
+                parseCommand({
+                    overlay: mode,
+                    requestId: 'ov-1',
+                    type: 'STREAM_OVERLAY'
+                })
+            ).toEqual({
+                command: {
+                    overlay: mode,
+                    requestId: 'ov-1',
+                    type: 'STREAM_OVERLAY'
+                },
+                ok: true
+            });
+            expect(
+                parseCommand({
+                    overlayMode: mode,
+                    type: 'STREAM_OVERLAY'
+                })
+            ).toEqual({
+                command: {
+                    overlay: mode,
+                    requestId: null,
+                    type: 'STREAM_OVERLAY'
+                },
+                ok: true
+            });
+        }
+
+        for (const bad of [undefined, null, '', 'hud', 1, true]) {
+            expect(
+                parseCommand({
+                    overlay: bad,
+                    requestId: 'bad-ov',
+                    type: 'STREAM_OVERLAY'
+                })
+            ).toEqual({
+                error: 'overlay must be off, intro or pinned',
+                ok: false,
+                requestId: 'bad-ov'
+            });
+            expect(
+                parseCommand({
+                    overlayMode: bad,
+                    requestId: 'bad-om',
+                    type: 'STREAM_OVERLAY'
+                })
+            ).toEqual({
+                error: 'overlay must be off, intro or pinned',
+                ok: false,
+                requestId: 'bad-om'
+            });
+        }
     });
 
     test('parses and validates STREAM_SYNC_DELAY', () => {

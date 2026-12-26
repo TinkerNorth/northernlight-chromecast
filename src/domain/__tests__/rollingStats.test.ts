@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 import {
     computePercentiles,
     createFpsWindow,
+    createInFlightDecodeRing,
     createSampleWindow,
     roundOrNull
 } from '../rollingStats';
@@ -124,5 +125,81 @@ describe('createFpsWindow', () => {
 
         // Stalling beyond the window clears stale timestamps and returns null.
         expect(win.fps(10_000)).toBeNull();
+    });
+
+    test('stays bounded under a 10,000-push same-millisecond burst and recovers to 60 fps', () => {
+        const win = createFpsWindow(1000);
+
+        for (let idx = 0; idx < 10_000; idx += 1) {
+            win.push(5000);
+        }
+
+        expect(win.fps(5000)).toBeNull();
+
+        for (let idx = 0; idx < 61; idx += 1) {
+            win.push(7000 + (idx * 1000) / 60);
+        }
+
+        expect(win.fps(8000)).toBe(60);
+    });
+});
+
+describe('createInFlightDecodeRing', () => {
+    test('tracks FIFO and out-of-order matches, optional fallbackOldest, clear and actual oldest-entry eviction', () => {
+        const ring = createInFlightDecodeRing(4);
+
+        expect(Object.isFrozen(ring)).toBe(true);
+        expect(ring.take(0, false)).toBeNull();
+        expect(ring.take(0, true)).toBeNull();
+
+        ring.push(100, 10, 11, 1);
+        ring.push(200, 20, 21, 2);
+        ring.push(300, 30, 31, 3);
+
+        // Mid-queue exact match shifts remaining entries without losing FIFO order.
+        expect(ring.take(200, false)).toEqual({
+            arrivalMs: 20,
+            decodeStartMs: 21,
+            hostMs: 2
+        });
+        expect(ring.take(999, false)).toBeNull();
+        // fallbackOldest pops the oldest entry (100) when timestamp does not match.
+        expect(ring.take(999, true)).toEqual({
+            arrivalMs: 10,
+            decodeStartMs: 11,
+            hostMs: 1
+        });
+        expect(ring.take(300, false)).toEqual({
+            arrivalMs: 30,
+            decodeStartMs: 31,
+            hostMs: 3
+        });
+        expect(ring.take(300, true)).toBeNull();
+
+        ring.push(400, 40, 41, 4);
+        ring.clear();
+        expect(ring.take(400, true)).toBeNull();
+
+        // Pushing past capacity evicts the oldest timestamps rather than retaining them.
+        const defaultRing = createInFlightDecodeRing();
+
+        for (let idx = 0; idx < 130; idx += 1) {
+            defaultRing.push(idx * 1000, idx, idx + 0.5, idx * 16);
+        }
+
+        for (let idx = 0; idx < 10; idx += 1) {
+            expect(defaultRing.take(idx * 1000, false)).toBeNull();
+        }
+
+        expect(defaultRing.take(10_000, false)).toEqual({
+            arrivalMs: 10,
+            decodeStartMs: 10.5,
+            hostMs: 160
+        });
+        expect(defaultRing.take(129_000, false)).toEqual({
+            arrivalMs: 129,
+            decodeStartMs: 129.5,
+            hostMs: 129 * 16
+        });
     });
 });

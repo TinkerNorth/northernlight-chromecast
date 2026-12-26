@@ -41,43 +41,24 @@ function recordVideoFrame(
 }
 
 /**
- * Request the next requestVideoFrameCallback and remember its handle.
- * @param core - WebRTC session core.
- */
-function requestNextVideoFrame(core: WebRtcSessionCore): void {
-    core.state.rvfcHandle = core.video.requestVideoFrameCallback(
-        (now, metadata) => {
-            handleVideoFrame(core, now, metadata);
-        }
-    );
-}
-
-/**
- * Handle one rVFC callback: report rendering, record stats and re-arm.
- * @param core - WebRTC session core.
- * @param now - rVFC callback timestamp.
- * @param metadata - rVFC frame metadata.
- */
-function handleVideoFrame(
-    core: WebRtcSessionCore,
-    now: number,
-    metadata: VideoFrameMetadataLike
-): void {
-    if (core.state.stopped) {
-        return;
-    }
-
-    notifyRendering(core);
-    recordVideoFrame(core, now, metadata);
-    requestNextVideoFrame(core);
-}
-
-/**
- * Start the requestVideoFrameCallback loop when the video element supports it.
+ * Start the requestVideoFrameCallback loop when the video element supports it,
+ * reusing a single session-scoped callback closure across every video frame.
  * @param core - WebRTC session core.
  */
 export function startVideoFrameLoop(core: WebRtcSessionCore): void {
-    if (core.video.hasRvfc()) {
-        requestNextVideoFrame(core);
+    if (!core.video.hasRvfc()) {
+        return;
     }
+
+    const onFrame = (now: number, metadata: VideoFrameMetadataLike): void => {
+        if (core.state.stopped) {
+            return;
+        }
+
+        notifyRendering(core);
+        recordVideoFrame(core, now, metadata);
+        core.state.rvfcHandle = core.video.requestVideoFrameCallback(onFrame);
+    };
+
+    core.state.rvfcHandle = core.video.requestVideoFrameCallback(onFrame);
 }

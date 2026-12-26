@@ -3,7 +3,7 @@ import {
     computeOverlayPhase,
     OVERLAY_REFRESH_MS
 } from '../domain/overlay';
-import type { StreamOverlayMode } from '../domain/protocol';
+import type { CaptureStrategy, StreamOverlayMode } from '../domain/protocol';
 import type { StreamEnginePort, StreamMetricsSnapshot } from '../stream/types';
 import type { OverlayRenderer } from '../ui/overlay';
 
@@ -15,7 +15,11 @@ export type HudMode = Exclude<StreamOverlayMode, 'off'>;
  * hides the HUD.
  */
 export interface StreamHudPort {
-    readonly start: (mode: HudMode, isCurrent: () => boolean) => void;
+    readonly start: (
+        mode: HudMode,
+        isCurrent: () => boolean,
+        captureStrategy?: CaptureStrategy | null
+    ) => void;
     readonly stop: () => void;
 }
 
@@ -32,12 +36,15 @@ export interface StreamHudDependencies {
 }
 
 interface HudRun {
+    readonly captureStrategy: CaptureStrategy | null;
+    readonly id: number;
     readonly isCurrent: () => boolean;
     readonly mode: HudMode;
     readonly startedAtMs: number;
 }
 
 interface HudState {
+    runId: number;
     timer: number | null;
 }
 
@@ -72,6 +79,7 @@ async function refresh(
     state: HudState,
     run: HudRun
 ): Promise<void> {
+    const active = (): boolean => run.id === state.runId && run.isCurrent();
     const elapsedMs = (): number => Math.max(0, deps.now() - run.startedAtMs);
     let snapshot: StreamMetricsSnapshot;
 
@@ -79,7 +87,7 @@ async function refresh(
         snapshot = await deps.streamEngine.getMetrics();
     } catch {
         if (
-            run.isCurrent() &&
+            active() &&
             computeOverlayPhase(run.mode, elapsedMs()) !== 'hidden'
         ) {
             scheduleRefresh(deps, state, run);
@@ -88,11 +96,16 @@ async function refresh(
         return;
     }
 
-    if (!run.isCurrent()) {
+    if (!active()) {
         return;
     }
 
-    const model = buildOverlayViewModel(run.mode, snapshot, elapsedMs());
+    const model = buildOverlayViewModel(
+        run.mode,
+        snapshot,
+        elapsedMs(),
+        run.captureStrategy
+    );
 
     deps.overlay.render(model);
 
@@ -108,8 +121,10 @@ async function refresh(
  * @returns Frozen StreamHudPort.
  */
 export function createStreamHud(deps: StreamHudDependencies): StreamHudPort {
-    const state: HudState = { timer: null };
+    const state: HudState = { runId: 0, timer: null };
     const stop = (): void => {
+        state.runId += 1;
+
         if (state.timer !== null) {
             deps.timers.clear(state.timer);
             state.timer = null;
@@ -119,9 +134,15 @@ export function createStreamHud(deps: StreamHudDependencies): StreamHudPort {
     };
 
     return Object.freeze({
-        start: (mode: HudMode, isCurrent: () => boolean): void => {
+        start: (
+            mode: HudMode,
+            isCurrent: () => boolean,
+            captureStrategy: CaptureStrategy | null = null
+        ): void => {
             stop();
             void refresh(deps, state, {
+                captureStrategy,
+                id: state.runId,
                 isCurrent,
                 mode,
                 startedAtMs: deps.now()

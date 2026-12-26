@@ -1,34 +1,22 @@
-import { isAudioMstgCtor, isMediaStreamCtor } from './guards';
+import {
+    closeMstgWriter,
+    isAudioMstgCtor,
+    isMediaStreamCtor,
+    isMstgWriterSaturated
+} from './guards';
 import type {
     StreamAudioDataLike,
-    StreamAudioMstgWriterLike,
     StreamAudioSink,
     StreamScope,
     StreamStagePort
 } from './types';
 
-const MAX_MSTG_IN_FLIGHT_WRITES = 2;
 const MSTG_MAX_LEAD_MS = 45;
 const MSTG_UNDERFLOW_RESET_MS = 40;
 
 interface MstgPacingState {
     playOriginMs: number | null;
     writtenDurationMs: number;
-}
-
-/**
- * Close an audio MSTG writer during teardown.
- * @param writer - MediaStreamTrackGenerator writable stream writer.
- */
-async function closeAudioMstgWriter(
-    writer: StreamAudioMstgWriterLike
-): Promise<void> {
-    try {
-        await writer.close();
-    } catch {
-        // close() rejects once the generator stream has errored or been
-        // stopped; the generator is stopped right after, so nothing leaks.
-    }
 }
 
 /**
@@ -49,26 +37,6 @@ function audioFrameDurationMs(audioData: StreamAudioDataLike): number {
     }
 
     return 0;
-}
-
-/**
- * Check whether the MSTG writer applies backpressure.
- * @param writer - MediaStreamTrackGenerator writable stream writer.
- * @param inFlightWrites - Number of writes not yet settled.
- * @returns True when the frame must be dropped.
- */
-function isWriterSaturated(
-    writer: StreamAudioMstgWriterLike,
-    inFlightWrites: number
-): boolean {
-    const desiredSize = writer.desiredSize;
-
-    return (
-        inFlightWrites >= MAX_MSTG_IN_FLIGHT_WRITES ||
-        (typeof desiredSize === 'number' &&
-            Number.isFinite(desiredSize) &&
-            desiredSize <= 0)
-    );
 }
 
 /**
@@ -160,7 +128,7 @@ export function createMstgAudioSink(
             }
 
             destroyed = true;
-            void closeAudioMstgWriter(writer);
+            void closeMstgWriter(writer);
             generator.stop();
             audioEl.pause();
             audioEl.setSrcObject(null);
@@ -175,7 +143,7 @@ export function createMstgAudioSink(
             }
 
             if (
-                isWriterSaturated(writer, inFlightWrites) ||
+                isMstgWriterSaturated(writer, inFlightWrites) ||
                 !admitPacedFrame(
                     pacing,
                     scope.performance.now(),

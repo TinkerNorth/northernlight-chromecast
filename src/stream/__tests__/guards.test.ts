@@ -8,6 +8,7 @@ import {
 } from '../../test/fakeStreamScope';
 import {
     applyReceiverLatencyHint,
+    closeMstgWriter,
     hasMethod,
     isAudioContextCtor,
     isAudioDecoderStatic,
@@ -18,6 +19,7 @@ import {
     isGpuLike,
     isMediaStreamCtor,
     isMstgCtor,
+    isMstgWriterSaturated,
     isPeerConnectionCtor,
     isVideoDecoderStatic,
     isWebGl2Context,
@@ -92,12 +94,25 @@ describe('stream runtime guards', () => {
         expect(readRenderAttachmentUsage(null)).toBe(0x10);
 
         const buf = new Uint8Array([1, 2, 3]).buffer;
+        const u8 = new Uint8Array([4, 5]);
+        const view = new DataView(buf, 1, 2);
 
         expect([...(toBinaryBytes(buf) ?? [])]).toEqual([1, 2, 3]);
-        expect([...(toBinaryBytes(new Uint8Array([4, 5])) ?? [])]).toEqual([
-            4, 5
-        ]);
+        expect(toBinaryBytes(u8)).toBe(u8);
+        expect([...(toBinaryBytes(view) ?? [])]).toEqual([2, 3]);
         expect(toBinaryBytes('text')).toBeNull();
+        expect(isMstgWriterSaturated({ desiredSize: 1 }, 0)).toBe(false);
+        expect(isMstgWriterSaturated({ desiredSize: 1 }, 2)).toBe(true);
+        expect(isMstgWriterSaturated({ desiredSize: 0 }, 0)).toBe(true);
+        expect(isMstgWriterSaturated({ desiredSize: null }, 0)).toBe(false);
+    });
+
+    test('closeMstgWriter swallows close rejections', async () => {
+        await expect(
+            closeMstgWriter({
+                close: async () => Promise.reject(new Error('already closed'))
+            })
+        ).resolves.toBeUndefined();
     });
 
     test('probes WebGPU adapter safely across missing, null, valid, fallback and throwing runtimes', async () => {

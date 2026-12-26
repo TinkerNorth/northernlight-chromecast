@@ -88,6 +88,26 @@ export function hasMethod(value: unknown, name: string): boolean {
 }
 
 /**
+ * Tell whether an unknown value is a callable function.
+ * @param value - Candidate value.
+ * @returns True when typeof value === 'function'.
+ */
+function isFunction(value: unknown): value is (...args: never[]) => unknown {
+    return typeof value === 'function';
+}
+
+/**
+ * Tell whether a value is a WebCodecs decoder static constructor.
+ * @param value - Candidate value.
+ * @returns True when callable and exposes isConfigSupported.
+ */
+function isDecoderStatic(value: unknown): boolean {
+    return (
+        isFunction(value) && isFunction(Reflect.get(value, 'isConfigSupported'))
+    );
+}
+
+/**
  * Narrow an unknown constructor value to RTCPeerConnection.
  * @param value - Candidate scope property.
  * @returns True when callable.
@@ -95,7 +115,7 @@ export function hasMethod(value: unknown, name: string): boolean {
 export function isPeerConnectionCtor(
     value: unknown
 ): value is StreamPeerConnectionCtor {
-    return typeof value === 'function';
+    return isFunction(value);
 }
 
 /**
@@ -106,7 +126,7 @@ export function isPeerConnectionCtor(
 export function isMediaStreamCtor(
     value: unknown
 ): value is StreamMediaStreamCtor {
-    return typeof value === 'function';
+    return isFunction(value);
 }
 
 /**
@@ -117,10 +137,7 @@ export function isMediaStreamCtor(
 export function isVideoDecoderStatic(
     value: unknown
 ): value is StreamVideoDecoderStatic {
-    return (
-        typeof value === 'function' &&
-        typeof Reflect.get(value, 'isConfigSupported') === 'function'
-    );
+    return isDecoderStatic(value);
 }
 
 /**
@@ -131,7 +148,7 @@ export function isVideoDecoderStatic(
 export function isEncodedVideoChunkCtor(
     value: unknown
 ): value is StreamEncodedVideoChunkCtor {
-    return typeof value === 'function';
+    return isFunction(value);
 }
 
 /**
@@ -140,7 +157,7 @@ export function isEncodedVideoChunkCtor(
  * @returns True when callable.
  */
 export function isMstgCtor(value: unknown): value is StreamMstgCtor {
-    return typeof value === 'function';
+    return isFunction(value);
 }
 
 /**
@@ -151,10 +168,7 @@ export function isMstgCtor(value: unknown): value is StreamMstgCtor {
 export function isAudioDecoderStatic(
     value: unknown
 ): value is StreamAudioDecoderStatic {
-    return (
-        typeof value === 'function' &&
-        typeof Reflect.get(value, 'isConfigSupported') === 'function'
-    );
+    return isDecoderStatic(value);
 }
 
 /**
@@ -165,7 +179,7 @@ export function isAudioDecoderStatic(
 export function isEncodedAudioChunkCtor(
     value: unknown
 ): value is StreamEncodedAudioChunkCtor {
-    return typeof value === 'function';
+    return isFunction(value);
 }
 
 /**
@@ -176,7 +190,7 @@ export function isEncodedAudioChunkCtor(
 export function isAudioContextCtor(
     value: unknown
 ): value is StreamAudioContextCtor {
-    return typeof value === 'function';
+    return isFunction(value);
 }
 
 /**
@@ -185,7 +199,7 @@ export function isAudioContextCtor(
  * @returns True when callable.
  */
 export function isAudioMstgCtor(value: unknown): value is StreamAudioMstgCtor {
-    return typeof value === 'function';
+    return isFunction(value);
 }
 
 /**
@@ -264,6 +278,10 @@ export function readRenderAttachmentUsage(gpuTextureUsage: unknown): number {
  * @returns Uint8Array view over binary bytes, or null for non-binary payloads.
  */
 export function toBinaryBytes(data: unknown): Uint8Array | null {
+    if (data instanceof Uint8Array) {
+        return data;
+    }
+
     if (data instanceof ArrayBuffer) {
         return new Uint8Array(data);
     }
@@ -299,6 +317,23 @@ export function readWebGpuAdapterInfo(
 }
 
 /**
+ * Build a frozen unavailable WebGpuAdapterInfo carrying a reason.
+ * @param reason - Why WebGPU is unavailable.
+ * @returns Frozen WebGpuAdapterInfo.
+ */
+function unavailableAdapter(reason: string): WebGpuAdapterInfo {
+    return Object.freeze({
+        architecture: '',
+        available: false,
+        description: '',
+        device: '',
+        isFallbackAdapter: false,
+        reason,
+        vendor: ''
+    });
+}
+
+/**
  * Probe WebGPU adapter availability without throwing on unsupported platforms.
  * @param scope - Injected browser scope.
  * @returns Frozen WebGpuAdapterInfo.
@@ -307,15 +342,7 @@ export async function probeWebGpuAdapter(
     scope: StreamScope
 ): Promise<WebGpuAdapterInfo> {
     if (!isGpuLike(scope.navigator.gpu)) {
-        return Object.freeze({
-            architecture: '',
-            available: false,
-            description: '',
-            device: '',
-            isFallbackAdapter: false,
-            reason: 'navigator.gpu missing',
-            vendor: ''
-        });
+        return unavailableAdapter('navigator.gpu missing');
     }
 
     try {
@@ -323,29 +350,11 @@ export async function probeWebGpuAdapter(
             powerPreference: 'high-performance'
         });
 
-        if (adapter === null) {
-            return Object.freeze({
-                architecture: '',
-                available: false,
-                description: '',
-                device: '',
-                isFallbackAdapter: false,
-                reason: 'requestAdapter returned null',
-                vendor: ''
-            });
-        }
-
-        return readWebGpuAdapterInfo(adapter);
+        return adapter === null
+            ? unavailableAdapter('requestAdapter returned null')
+            : readWebGpuAdapterInfo(adapter);
     } catch (error) {
-        return Object.freeze({
-            architecture: '',
-            available: false,
-            description: '',
-            device: '',
-            isFallbackAdapter: false,
-            reason: describeError(error),
-            vendor: ''
-        });
+        return unavailableAdapter(describeError(error));
     }
 }
 
@@ -420,6 +429,51 @@ export function classifyPeerLink(pc: StreamPeerConnectionLike): PeerLink {
     }
 
     return state === 'disconnected' ? 'interrupted' : 'up';
+}
+
+const MAX_MSTG_IN_FLIGHT_WRITES = 2;
+
+export interface ClosableMstgWriter {
+    readonly close: () => Promise<void>;
+}
+
+export interface BackpressuredMstgWriter {
+    readonly desiredSize?: number | null | undefined;
+}
+
+/**
+ * Close a MediaStreamTrackGenerator writer cleanly, ignoring teardown races.
+ * @param writer - Video or audio MSTG writable stream writer.
+ */
+export async function closeMstgWriter(
+    writer: ClosableMstgWriter
+): Promise<void> {
+    try {
+        await writer.close();
+    } catch {
+        // close() rejects once the generator stream has errored or been
+        // stopped; the generator is stopped right after, so nothing leaks.
+    }
+}
+
+/**
+ * Check whether a MediaStreamTrackGenerator writer applies backpressure.
+ * @param writer - Video or audio MSTG writable stream writer.
+ * @param inFlightWrites - Number of writes not yet settled.
+ * @returns True when the frame must be dropped.
+ */
+export function isMstgWriterSaturated(
+    writer: BackpressuredMstgWriter,
+    inFlightWrites: number
+): boolean {
+    const { desiredSize } = writer;
+
+    return (
+        inFlightWrites >= MAX_MSTG_IN_FLIGHT_WRITES ||
+        (typeof desiredSize === 'number' &&
+            Number.isFinite(desiredSize) &&
+            desiredSize <= 0)
+    );
 }
 
 /**

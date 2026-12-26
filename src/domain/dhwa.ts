@@ -1,5 +1,12 @@
+import {
+    asByteView,
+    hasHeaderMagic,
+    readFloat64Le,
+    readUint16Le,
+    readUint32Le,
+    readUint8
+} from './bytes';
 import { expectDefined } from './report';
-import { asByteView } from './bytes';
 
 export const DHWA_MAGIC_0 = 0x44;
 
@@ -128,14 +135,15 @@ export function encodeDhwaPacket(
     const out = new Uint8Array(DHWA_HEADER_BYTES + payloadLen);
     const view = new DataView(out.buffer, out.byteOffset, DHWA_HEADER_BYTES);
 
-    view.setUint8(0, DHWA_MAGIC_0);
-    view.setUint8(1, DHWA_MAGIC_1);
-    view.setUint8(2, DHWA_MAGIC_2);
-    view.setUint8(3, DHWA_MAGIC_3);
-    view.setUint8(4, header.codec & 0xff);
-    view.setUint8(5, header.flags & 0xff);
-    view.setUint8(6, header.channels & 0xff);
-    view.setUint8(7, 0);
+    out.set([
+        DHWA_MAGIC_0,
+        DHWA_MAGIC_1,
+        DHWA_MAGIC_2,
+        DHWA_MAGIC_3,
+        header.codec,
+        header.flags,
+        header.channels
+    ]);
     view.setUint16(8, header.sampleRate & 0xffff, true);
     view.setUint16(10, payloadLen & 0xffff, true);
     view.setUint32(12, header.frameId >>> 0, true);
@@ -155,32 +163,26 @@ export function decodeDhwaPacket(
 ): DhwaPacket | null {
     const bytes = asByteView(input);
 
-    if (bytes.byteLength < DHWA_HEADER_BYTES) {
-        return null;
-    }
-
-    const view = new DataView(
-        bytes.buffer,
-        bytes.byteOffset,
-        DHWA_HEADER_BYTES
-    );
-
     if (
-        view.getUint8(0) !== DHWA_MAGIC_0 ||
-        view.getUint8(1) !== DHWA_MAGIC_1 ||
-        view.getUint8(2) !== DHWA_MAGIC_2 ||
-        view.getUint8(3) !== DHWA_MAGIC_3
+        !hasHeaderMagic(
+            bytes,
+            DHWA_HEADER_BYTES,
+            DHWA_MAGIC_0,
+            DHWA_MAGIC_1,
+            DHWA_MAGIC_2,
+            DHWA_MAGIC_3
+        )
     ) {
         return null;
     }
 
-    const codec = view.getUint8(4);
-    const flags = view.getUint8(5);
-    const channelsByte = view.getUint8(6);
-    const sampleRate = view.getUint16(8, true);
-    const payloadLen = view.getUint16(10, true);
-    const frameId = view.getUint32(12, true);
-    const hostCaptureMs = view.getFloat64(16, true);
+    const codec = readUint8(bytes, 4);
+    const flags = readUint8(bytes, 5);
+    const channelsByte = readUint8(bytes, 6);
+    const sampleRate = readUint16Le(bytes, 8);
+    const payloadLen = readUint16Le(bytes, 10);
+    const frameId = readUint32Le(bytes, 12);
+    const hostCaptureMs = readFloat64Le(bytes, 16);
 
     if (
         (channelsByte !== 2 && channelsByte !== 6) ||

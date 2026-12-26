@@ -1,4 +1,4 @@
-import type { IncomingCommand } from './protocol';
+import type { IncomingCommand, StopReason } from './protocol';
 import {
     reduceProbeCommand,
     reduceProbeFailed,
@@ -23,6 +23,7 @@ import {
     reduceStreamAnswer,
     reduceStreamHealth,
     reduceStreamIce,
+    reduceStreamOverlay,
     reduceStreamRendering,
     reduceStreamStart,
     reduceStreamStallTimedOut,
@@ -112,7 +113,10 @@ function applyPresence(
  * @param reason - Why the sender stops, or null.
  * @returns Reduction.
  */
-function reduceStop(state: ReceiverState, reason: 'failed' | null): Reduction {
+function reduceStop(
+    state: ReceiverState,
+    reason: StopReason | null
+): Reduction {
     if (reason === 'failed') {
         if (state.session !== null) {
             return failStream(state, state.session, 'sender-failed');
@@ -208,6 +212,8 @@ function reduceCommand(
             return reduceStreamAnswer(state, senderId, command);
         case 'STREAM_ICE':
             return reduceStreamIce(state, senderId, command);
+        case 'STREAM_OVERLAY':
+            return reduceStreamOverlay(state, senderId, command);
         case 'STREAM_START':
             return reduceStreamStart(state, senderId, command);
         case 'STREAM_STATS':

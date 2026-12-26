@@ -32,6 +32,10 @@ const FIELD = Object.freeze({
 const MAX_PROTOCOL_VERSION = 3;
 const PAYLOAD_TYPE_BINARY = 1;
 const PAYLOAD_TYPE_STRING = 0;
+const UTF8_DECODER = new TextDecoder('utf-8', {
+    fatal: true,
+    ignoreBOM: true
+});
 
 /**
  * Encode a CastMessage as protobuf, with protocol version CASTV2_1_0.
@@ -69,10 +73,7 @@ function readText(bytes: Uint8Array | undefined): string | null {
     }
 
     try {
-        return new TextDecoder('utf-8', {
-            fatal: true,
-            ignoreBOM: true
-        }).decode(bytes);
+        return UTF8_DECODER.decode(bytes);
     } catch {
         return null;
     }

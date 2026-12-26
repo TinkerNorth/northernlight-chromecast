@@ -655,6 +655,10 @@ export interface FakeStageBundle {
     readonly pauseCalls: () => number;
     readonly playCalls: () => number;
     readonly port: StreamStagePort;
+    readonly rvfcCallbacks: readonly ((
+        now: number,
+        meta: VideoFrameMetadataLike
+    ) => void)[];
     readonly setPlaybackQuality: (
         quality: VideoPlaybackQualityLike | null
     ) => void;
@@ -679,6 +683,10 @@ export function createFakeStage(
 ): FakeStageBundle {
     const audioHandles: FakeAudioHandle[] = [];
     const drawnFrames: unknown[] = [];
+    const rvfcCallbacks: ((
+        now: number,
+        meta: VideoFrameMetadataLike
+    ) => void)[] = [];
     const srcObjects: unknown[] = [];
     let firstPictureCb: (() => void) | null = null;
     let height = 0;
@@ -741,6 +749,7 @@ export function createFakeStage(
         },
         requestVideoFrameCallback: (onFrame): number => {
             rvfcCb = onFrame;
+            rvfcCallbacks.push(onFrame);
 
             const id = nextRvfcId;
 
@@ -807,6 +816,7 @@ export function createFakeStage(
             mountCanvas: (): StreamCanvasHandle => canvas,
             mountVideo: (): StreamVideoHandle => video
         },
+        rvfcCallbacks,
         setPlaybackQuality: (quality): void => {
             playbackQuality = quality;
         },
@@ -836,6 +846,7 @@ export interface FakeAudioBufferSourceInstance {
     readonly connectedTo: unknown[];
     readonly disconnectCalls: () => number;
     readonly emitEnded: () => void;
+    readonly onended: () => StreamAudioBufferSourceNodeLike['onended'];
     readonly startedAt: number[];
     readonly stopCalls: () => number;
 }
@@ -850,6 +861,7 @@ export interface FakeAudioContextInstance {
         readonly sampleRate: number;
     }[];
     readonly destination: StreamAudioDestinationLike;
+    readonly resolveResume: () => void;
     readonly resumeCalls: () => number;
     readonly setCurrentTime: (seconds: number) => void;
     readonly setOutputLatency: (seconds: number | undefined) => void;
@@ -904,6 +916,7 @@ export interface FakeStreamEnv {
 
 export interface FakeStreamEnvOptions {
     readonly audioContextCloseThrows?: boolean | undefined;
+    readonly audioContextDeferResume?: boolean | undefined;
     readonly audioContextDestinationThrows?: boolean | undefined;
     readonly audioContextInitialState?: string | undefined;
     readonly audioContextMaxChannels?: number | undefined;
@@ -1228,6 +1241,7 @@ class FakeAudioContext implements StreamAudioContextLike {
     private currentSec = 0;
     private currentState: string;
     private latencySec: number | undefined;
+    private readonly pendingResumes: (() => void)[] = [];
     private resumeCount = 0;
     private readonly sources: FakeAudioBufferSourceInstance[] = [];
 
@@ -1263,6 +1277,13 @@ class FakeAudioContext implements StreamAudioContextLike {
             closeCalls: (): number => this.closeCount,
             createdBuffers: this.createdBuffers,
             destination: this.destination,
+            resolveResume: (): void => {
+                this.currentState = 'running';
+
+                for (const resolve of this.pendingResumes.splice(0)) {
+                    resolve();
+                }
+            },
             resumeCalls: (): number => this.resumeCount,
             setCurrentTime: (seconds: number): void => {
                 this.currentSec = seconds;
@@ -1324,7 +1345,10 @@ class FakeAudioContext implements StreamAudioContextLike {
         return {
             duration,
             getChannelData: (channel: number): Float32Array =>
-                data[channel] ?? new Float32Array(length)
+                data[channel] ?? new Float32Array(length),
+            length,
+            numberOfChannels,
+            sampleRate
         };
     }
 
@@ -1365,6 +1389,8 @@ class FakeAudioContext implements StreamAudioContextLike {
             emitEnded: (): void => {
                 node.onended?.();
             },
+            onended: (): StreamAudioBufferSourceNodeLike['onended'] =>
+                node.onended,
             startedAt,
             stopCalls: (): number => stopCount
         });
@@ -1377,6 +1403,12 @@ class FakeAudioContext implements StreamAudioContextLike {
 
         if (this.options.audioContextResumeThrows === true) {
             return Promise.reject(new Error('resume blocked'));
+        }
+
+        if (this.options.audioContextDeferResume === true) {
+            return new Promise<void>((resolve) => {
+                this.pendingResumes.push(resolve);
+            });
         }
 
         this.currentState = 'running';

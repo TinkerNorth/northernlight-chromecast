@@ -38,6 +38,7 @@ describe('createFrameReassembler', () => {
             const frame = reassembler.push(singleDecoded);
 
             expect(frame?.frameId).toBe(1);
+            expect(frame?.payload).toBe(singleDecoded.payload);
             expect([...(frame?.payload ?? [])]).toEqual([10, 20]);
             expect(Object.isFrozen(frame)).toBe(true);
         }
