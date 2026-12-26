@@ -72,16 +72,16 @@ describe('createSessionHealth', () => {
 
         expect(Object.isFrozen(health)).toBe(true);
 
-        health.observeLiveness(10, 1, 0);
-        health.observeLiveness(20, 2, 1_000);
+        health.observeLiveness(10, 1, 0, false);
+        health.observeLiveness(20, 2, 1_000, false);
         expect(reports).toEqual([]);
 
-        health.observeLiveness(20, 2, 6_000);
-        health.observeLiveness(20, 2, 7_000);
+        health.observeLiveness(20, 2, 6_000, false);
+        health.observeLiveness(20, 2, 7_000, false);
         expect(reports).toEqual(['stalled']);
 
-        health.observeLiveness(20, 3, 8_000);
-        health.observeLiveness(21, 3, 9_000);
+        health.observeLiveness(20, 3, 8_000, false);
+        health.observeLiveness(21, 3, 9_000, false);
         expect(reports).toEqual(['stalled', 'live']);
     });
 
@@ -109,13 +109,13 @@ describe('createSessionHealth', () => {
         const pc = createFakePeerConnection();
 
         health.watchPeer(pc);
-        health.observeLiveness(0, 1, 0);
-        health.observeLiveness(0, 1, 5_000);
+        health.observeLiveness(0, 1, 0, false);
+        health.observeLiveness(0, 1, 5_000, false);
         pc.setConnectionState('disconnected');
         pc.onconnectionstatechange?.();
         expect(reports).toEqual(['stalled']);
 
-        health.observeLiveness(0, 2, 6_000);
+        health.observeLiveness(0, 2, 6_000, false);
         expect(reports).toEqual(['stalled']);
 
         pc.setConnectionState('connected');
@@ -123,7 +123,7 @@ describe('createSessionHealth', () => {
         expect(reports).toEqual(['stalled', 'live']);
     });
 
-    test('a failed connection or an exhausted decoder is reported once and nothing follows it', () => {
+    test('a failed connection, an exhausted decoder or a codec that cannot be played is reported once and nothing follows it', () => {
         const connection = createRig();
         const pc = createFakePeerConnection();
 
@@ -133,16 +133,46 @@ describe('createSessionHealth', () => {
         pc.onconnectionstatechange?.();
         pc.setConnectionState('connected');
         pc.onconnectionstatechange?.();
-        connection.health.reportDecoderFailed();
-        connection.health.observeLiveness(0, 1, 0);
-        connection.health.observeLiveness(0, 1, 60_000);
+        connection.health.reportFailed('decoder-failed');
+        connection.health.observeLiveness(0, 1, 0, false);
+        connection.health.observeLiveness(0, 1, 60_000, false);
         expect(connection.reports).toEqual(['connection-failed']);
 
-        const decoder = createRig();
+        for (const failure of [
+            'decoder-failed',
+            'start-failed',
+            'unsupported'
+        ] as const) {
+            const { health, reports } = createRig();
 
-        decoder.health.reportDecoderFailed();
-        decoder.health.reportDecoderFailed();
-        expect(decoder.reports).toEqual(['decoder-failed']);
+            health.reportFailed(failure);
+            health.reportFailed('decoder-failed');
+            health.observeLiveness(0, 1, 0, false);
+            health.observeLiveness(0, 1, 60_000, false);
+            expect(reports).toEqual([failure]);
+        }
+    });
+
+    test('says again that the link is lost once there is a picture, and only then', () => {
+        const { health, reports, stop } = createRig();
+        const pc = createFakePeerConnection();
+
+        health.repeatStall();
+        expect(reports).toEqual([]);
+        health.watchPeer(pc);
+        pc.setConnectionState('disconnected');
+        pc.onconnectionstatechange?.();
+        health.repeatStall();
+        expect(reports).toEqual(['stalled', 'stalled']);
+        pc.setConnectionState('connected');
+        pc.onconnectionstatechange?.();
+        health.repeatStall();
+        expect(reports).toEqual(['stalled', 'stalled', 'live']);
+        pc.setConnectionState('disconnected');
+        pc.onconnectionstatechange?.();
+        stop();
+        health.repeatStall();
+        expect(reports).toHaveLength(4);
     });
 
     test('a stopped session reports nothing', () => {
@@ -153,9 +183,9 @@ describe('createSessionHealth', () => {
         stop();
         pc.setConnectionState('failed');
         pc.onconnectionstatechange?.();
-        health.reportDecoderFailed();
-        health.observeLiveness(0, 1, 0);
-        health.observeLiveness(0, 1, 60_000);
+        health.reportFailed('decoder-failed');
+        health.observeLiveness(0, 1, 0, false);
+        health.observeLiveness(0, 1, 60_000, false);
 
         expect(reports).toEqual([]);
     });

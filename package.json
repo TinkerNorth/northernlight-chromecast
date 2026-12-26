@@ -40,6 +40,7 @@
     "scripts": {
         "start": "vite",
         "build": "vite build",
+        "cast-bridge": "node tools/cast-bridge/main.ts",
         "check": "npm run lint && npm run test:coverage && npm run build",
         "format": "prettier --write .",
         "format:check": "prettier --check .",
@@ -48,8 +49,8 @@
         "lint:code": "eslint --max-warnings=0",
         "lint:css": "stylelint --max-warnings=0 --report-needless-disables \"src/**/*.css\"",
         "lint:ts": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.node.json",
-        "test": "vitest run",
-        "test:coverage": "vitest run --coverage",
+        "test": "vitest run && vitest run --config vitest.tools.config.ts",
+        "test:coverage": "vitest run --coverage && vitest run --coverage --config vitest.tools.config.ts",
         "test:e2e": "playwright test",
         "test:watch": "vitest"
     },

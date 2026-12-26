@@ -54,6 +54,7 @@ function buildStartRequest(
         audio: command.audio,
         audioRender: command.audioRender,
         dcAudio: command.dcAudio,
+        frameKeepalive: command.frameKeepalive,
         hintMs: command.hintMs,
         mode: command.mode,
         onHealth: (health): void => {

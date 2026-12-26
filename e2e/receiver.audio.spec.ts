@@ -34,7 +34,8 @@ import {
 import {
     openReceiver,
     sentMessages,
-    useReceiverServer
+    useReceiverServer,
+    expectClosed
 } from './receiver.helpers';
 
 useReceiverServer();
@@ -553,9 +554,7 @@ async function verifyWebCodecsAudioLoopback(
         });
     }, DISH_NAMESPACE);
 
-    await expect(page.locator('#screen')).toBeVisible();
-    await expect(page.locator('#status')).toHaveText('Ready');
-    await expect(page.locator('#streamStage')).toBeHidden();
+    await expectClosed(page);
     guards.assertClean();
 }
 

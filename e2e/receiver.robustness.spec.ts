@@ -8,7 +8,8 @@ import { STREAM_STALL_AFTER_MS } from '../src/domain/streamLiveness';
 import {
     openReceiver,
     sentMessages,
-    useReceiverServer
+    useReceiverServer,
+    expectClosed
 } from './receiver.helpers';
 
 useReceiverServer();
@@ -260,7 +261,9 @@ test('tells every sender its status and sets the Cast application state as its l
 
     expect(await broadcastStatuses(page)).toEqual([
         {
+            display: { height: 720, width: 1280 },
             phase: 'ready',
+            protocol: 1,
             requestId: null,
             stream: null,
             streamFailure: null,
@@ -270,7 +273,7 @@ test('tells every sender its status and sets the Cast application state as its l
     ]);
     expect(
         await page.evaluate(() => window.__testCast?.applicationStates())
-    ).toEqual(['Ready']);
+    ).toEqual(['']);
 
     await page.evaluate((namespace) => {
         window.__testCast?.deliver(namespace, 'sender-1', {
@@ -299,17 +302,19 @@ test('ends a stream that renders nothing within its start bound and names why on
 
     expect(offer.sessionId).toBe('s-1');
     expect(await lastStreamStage(page)).toBe('starting');
-    await expect(page.locator('#status')).toHaveText('Starting stream');
+    await expect(page.locator('#status')).toHaveText('Starting…');
 
     await expect(page.locator('#status')).toHaveText(
-        'Stream could not start: no video arrived',
+        "Couldn't show the screen",
         { timeout: STREAM_START_TIMEOUT_MS + 5_000 }
     );
     await expect(page.locator('#screen')).toBeVisible();
     await expect(page.locator('#streamStage')).toBeHidden();
     expect((await broadcastStatuses(page)).slice(-1)).toEqual([
         {
+            display: { height: 720, width: 1280 },
             phase: 'ready',
+            protocol: 1,
             requestId: null,
             stream: null,
             streamFailure: {
@@ -325,7 +330,7 @@ test('ends a stream that renders nothing within its start bound and names why on
         (
             await page.evaluate(() => window.__testCast?.applicationStates())
         )?.slice(-1)
-    ).toEqual(['Stream could not start: no video arrived']);
+    ).toEqual(["Couldn't show the screen"]);
 
     await page.evaluate((namespace) => {
         window.__testCast?.deliver(namespace, 'sender-1', {
@@ -333,7 +338,9 @@ test('ends a stream that renders nothing within its start bound and names why on
             type: 'STREAM_STOP'
         });
     }, DISH_NAMESPACE);
-    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator('#status')).toHaveText(
+        "Couldn't show the screen"
+    );
     guards.assertClean();
 });
 
@@ -388,9 +395,7 @@ test('marks a live stream stalled when its sender goes quiet and live again when
         })
         .toBe('stalled');
     await expect(page.locator('#screen')).toBeVisible();
-    await expect(page.locator('#status')).toHaveText(
-        'Connection lost, waiting for the stream'
-    );
+    await expect(page.locator('#status')).toHaveText('Connection lost');
 
     await setSenderQuiet(page, false);
     await expect
@@ -410,6 +415,6 @@ test('marks a live stream stalled when its sender goes quiet and live again when
             type: 'STREAM_STOP'
         });
     }, DISH_NAMESPACE);
-    await expect(page.locator('#status')).toHaveText('Ready');
+    await expectClosed(page);
     guards.assertClean();
 });

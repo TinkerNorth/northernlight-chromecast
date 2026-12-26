@@ -33,9 +33,9 @@ describe('receiver machine: probing', () => {
         const first = reduceReceiver(readyState(), probe('s1', 'a'));
         const second = reduceReceiver(first.state, probe('s2', 'b'));
 
-        expect(first.state.probe).toBe('pending');
+        expect(first.state.probe).toBe('running');
         expect(first.effects).toEqual([{ type: 'StartProbe' }]);
-        expect(second.state.probe).toBe('pending');
+        expect(second.state.probe).toBe('running');
         expect(second.effects).toEqual([]);
         expect(second.state.probeWaiters).toEqual([
             { requestId: 'a', senderId: 's1' },
@@ -44,53 +44,16 @@ describe('receiver machine: probing', () => {
         expect(Object.isFrozen(second.state.probeWaiters)).toBe(true);
     });
 
-    test('a run that is requested starts with a fresh list of rows, and only once', () => {
-        const pending = reduceReceiver(readyState(), probe('s1', 'a')).state;
-        const running = reduceReceiver(pending, { type: 'ProbeRunStarted' });
-        const again = reduceReceiver(running.state, {
-            type: 'ProbeRunStarted'
-        });
-        const idle = readyState();
-
-        expect(running.state.probe).toBe('running');
-        expect(running.state.probeRows).toEqual([]);
-        expect(running.state.probeRows).not.toBe(pending.probeRows);
-        expect(again.state).toBe(running.state);
-        expect(reduceReceiver(idle, { type: 'ProbeRunStarted' }).state).toBe(
-            idle
-        );
-    });
-
-    test('finished sections become rows only while the run is live', () => {
-        const section: ReceiverEvent = {
-            label: 'screen',
-            text: '1920x1080',
-            type: 'ProbeSectionReported'
-        };
-        const pending = reduceReceiver(readyState(), probe('s1', 'a')).state;
-        const running = run(pending, [{ type: 'ProbeRunStarted' }, section]);
-
-        expect(running.state.probeRows).toEqual([
-            { label: 'screen', text: '1920x1080' }
-        ]);
-        expect(Object.isFrozen(running.state.probeRows)).toBe(true);
-        expect(reduceReceiver(pending, section).state).toBe(pending);
-        expect(reduceReceiver(readyState(), section).effects).toEqual([]);
-    });
-
-    test('a healthy report answers every waiter in order, is cached and leaves the rows on screen', () => {
+    test('a healthy report answers every waiter in order, and is cached', () => {
         const result = run(readyState(), [
             probe('s1', 'a'),
             probe('s2', 'b'),
-            { type: 'ProbeRunStarted' },
-            { label: 'screen', text: 'ok', type: 'ProbeSectionReported' },
             { report: HEALTHY_REPORT, type: 'ProbeSucceeded' }
         ]);
 
         expect(result.state).toMatchObject({
             cachedReport: HEALTHY_REPORT,
             probe: 'idle',
-            probeRows: [{ label: 'screen', text: 'ok' }],
             probeWaiters: []
         });
         expect(result.effects.slice(1)).toEqual([
@@ -118,7 +81,6 @@ describe('receiver machine: probing', () => {
     test('a cached report is served at once, without a run', () => {
         const cached = run(readyState(), [
             probe('s1', 'a'),
-            { type: 'ProbeRunStarted' },
             { report: HEALTHY_REPORT, type: 'ProbeSucceeded' }
         ]).state;
         const result = reduceReceiver(cached, probe('s3', 'cached'));
@@ -140,7 +102,6 @@ describe('receiver machine: probing', () => {
     test('a report with a failed section is delivered but never cached', () => {
         const result = run(readyState(), [
             probe('s1', 'a'),
-            { type: 'ProbeRunStarted' },
             { report: PARTIAL_REPORT, type: 'ProbeSucceeded' }
         ]);
         const next = reduceReceiver(result.state, probe('s1', 'b'));
@@ -164,7 +125,6 @@ describe('receiver machine: probing', () => {
         const result = run(readyState(), [
             probe('s1', 'a'),
             probe('s2', 'b'),
-            { type: 'ProbeRunStarted' },
             { message: 'batch failed', type: 'ProbeFailed' }
         ]);
 
@@ -203,7 +163,6 @@ describe('receiver machine: probing', () => {
         ).state;
         const overflow = reduceReceiver(waiting, probe('s2', 'overflow'));
         const settled = run(waiting, [
-            { type: 'ProbeRunStarted' },
             { message: 'batch failed', type: 'ProbeFailed' }
         ]);
 

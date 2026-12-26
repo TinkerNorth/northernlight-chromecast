@@ -14,11 +14,13 @@ from pathlib import Path
 DEFAULT_TARGETS = (
     Path("src"),
     Path("e2e"),
+    Path("tools"),
     Path("scripts"),
     Path(".github/workflows"),
     Path(".githooks/pre-commit"),
     Path("vite.config.ts"),
     Path("vitest.config.ts"),
+    Path("vitest.tools.config.ts"),
     Path("playwright.config.ts"),
     Path("eslint.config.mjs"),
 )

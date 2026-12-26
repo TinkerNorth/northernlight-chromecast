@@ -43,6 +43,7 @@ const METRIC_WINDOW_SIZE = 256;
 export interface WebRtcSessionState {
     audioInitError: string | null;
     audioPipeline: WebCodecsAudioPipeline | null;
+    channelsRefused: number;
     pingSeq: number;
     prevStats: WebRtcStatsCursor | null;
     rendered: boolean;
@@ -59,7 +60,7 @@ export interface WebRtcSessionCore {
     readonly mediaStream: StreamMediaStreamLike;
     readonly metaTable: MetaFrameTable;
     readonly pc: StreamPeerConnectionLike;
-    readonly pingIntervals: number[];
+    readonly intervals: number[];
     readonly pingTimeouts: number[];
     readonly presE2eWindow: SampleWindow;
     readonly rafTracker: RafTracker;
@@ -67,7 +68,6 @@ export interface WebRtcSessionCore {
     readonly rvfcFpsWindow: FpsWindow;
     readonly rxInternalWindow: SampleWindow;
     readonly scope: StreamScope;
-    readonly stage: StreamStagePort;
     readonly state: WebRtcSessionState;
     readonly useDcAudio: boolean;
     readonly video: StreamVideoHandle;
@@ -136,6 +136,7 @@ export function createWebRtcSessionCore(
         : { audioInitError: null, audioPipeline: null };
     const state: WebRtcSessionState = {
         ...audio,
+        channelsRefused: 0,
         pingSeq: 0,
         prevStats: null,
         rendered: false,
@@ -149,10 +150,10 @@ export function createWebRtcSessionCore(
         clockSync,
         e2eWindow: createSampleWindow(METRIC_WINDOW_SIZE),
         health: createSessionHealth(request.onHealth, () => state.stopped),
+        intervals: [],
         mediaStream,
         metaTable: createMetaFrameTable(METRIC_WINDOW_SIZE),
         pc,
-        pingIntervals: [],
         pingTimeouts: [],
         presE2eWindow: createSampleWindow(METRIC_WINDOW_SIZE),
         rafTracker: createRafTracker(scope),
@@ -160,7 +161,6 @@ export function createWebRtcSessionCore(
         rvfcFpsWindow: createFpsWindow(),
         rxInternalWindow: createSampleWindow(METRIC_WINDOW_SIZE),
         scope,
-        stage,
         state,
         useDcAudio,
         video
@@ -190,11 +190,12 @@ export function notifyRendering(core: WebRtcSessionCore): void {
 
     core.state.rendered = true;
     core.request.onRendering();
+    core.health.repeatStall();
 }
 
 /**
  * Tear the session down once: cancel rAF, rVFC and ping timers, close
- * channels, tracks and the peer connection, destroy audio and clear the stage.
+ * channels, tracks and the peer connection, destroy audio and unmount the video.
  * @param core - WebRTC session core.
  */
 export function stopWebRtcSession(core: WebRtcSessionCore): void {
@@ -216,7 +217,7 @@ export function stopWebRtcSession(core: WebRtcSessionCore): void {
         scope.clearTimeout(id);
     }
 
-    for (const id of core.pingIntervals.splice(0)) {
+    for (const id of core.intervals.splice(0)) {
         scope.clearInterval(id);
     }
 
@@ -230,5 +231,5 @@ export function stopWebRtcSession(core: WebRtcSessionCore): void {
     video.setSrcObject(null);
     closePeerConnection(core.pc);
     state.audioPipeline?.destroy();
-    core.stage.clear();
+    video.unmount();
 }

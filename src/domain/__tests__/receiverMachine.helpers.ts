@@ -12,6 +12,7 @@ export const START_COMMAND: StreamStartCommand = Object.freeze({
     audio: false,
     audioRender: 'auto',
     dcAudio: false,
+    frameKeepalive: false,
     hintMs: null,
     mode: 'webcodecs-dc',
     overlay: 'off',
@@ -129,4 +130,81 @@ export function stalledState(): ReceiverState {
     return run(liveState(), [
         { generation: 1, health: 'stalled', type: 'StreamHealthChanged' }
     ]).state;
+}
+
+export interface ClockedMachine {
+    readonly advance: (ms: number) => void;
+    readonly closedAtMs: () => number | null;
+    readonly send: (event: ReceiverEvent) => readonly ReceiverEffect[];
+    readonly state: () => ReceiverState;
+}
+
+/**
+ * Run the machine on a clock of its own: it arms, clears and fires the timers
+ * the effects name, as the coordinator does.
+ * @param initial - Starting state, with no timer armed.
+ * @returns Machine that starts at zero milliseconds.
+ */
+export function clockedMachine(initial: ReceiverState): ClockedMachine {
+    const timers = new Map<
+        string,
+        { readonly dueMs: number; readonly event: ReceiverEvent }
+    >();
+    let closedAtMs: number | null = null;
+    let current = initial;
+    let nowMs = 0;
+
+    const send = (event: ReceiverEvent): readonly ReceiverEffect[] => {
+        const result = reduceReceiver(current, event);
+
+        current = result.state;
+
+        for (const effect of result.effects) {
+            if (effect.type === 'ArmTimer') {
+                timers.set(effect.timer, {
+                    dueMs: nowMs + effect.delayMs,
+                    event: effect.event
+                });
+            } else if (effect.type === 'ClearTimer') {
+                timers.delete(effect.timer);
+            } else if (effect.type === 'StopApplication') {
+                closedAtMs = nowMs;
+            }
+        }
+
+        return result.effects;
+    };
+
+    const nextDue = (
+        untilMs: number
+    ): readonly [string, number, ReceiverEvent] | null => {
+        const due = [...timers]
+            .filter(([, { dueMs }]) => dueMs <= untilMs)
+            .sort(([, a], [, b]) => a.dueMs - b.dueMs)[0];
+
+        return due === undefined ? null : [due[0], due[1].dueMs, due[1].event];
+    };
+
+    return {
+        advance: (ms: number): void => {
+            const untilMs = nowMs + ms;
+
+            for (
+                let due = nextDue(untilMs);
+                due !== null;
+                due = nextDue(untilMs)
+            ) {
+                const [timer, dueMs, event] = due;
+
+                nowMs = dueMs;
+                timers.delete(timer);
+                send(event);
+            }
+
+            nowMs = untilMs;
+        },
+        closedAtMs: () => closedAtMs,
+        send,
+        state: () => current
+    };
 }

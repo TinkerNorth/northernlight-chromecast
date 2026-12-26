@@ -1,7 +1,3 @@
-:root {
-    color-scheme: dark;
-}
-
 * {
     box-sizing: border-box;
 }
@@ -13,27 +9,38 @@ body {
 }
 
 body {
-    background: #0e1116;
-    color: #e8edf2;
+    background: var(--dish-background);
+    color: var(--dish-on-surface);
     font-family: Roboto, system-ui, sans-serif;
     overflow: hidden;
 }
 
 .screen {
-    background: #0e1116;
-    display: flex;
-    flex-direction: column;
-    gap: 2vh;
+    background: var(--dish-background);
     height: 100%;
-    padding: 5vh 6vw;
     position: relative;
     z-index: 2;
 }
 
-.screen[hidden],
-.streamStage[hidden],
-.streamOverlay[hidden] {
-    display: none;
+.report {
+    display: flex;
+    flex-direction: column;
+    gap: 2vh;
+    padding: 5vh 6vw;
+}
+
+.glyph {
+    color: var(--dish-brand-glyph);
+    height: 30vh;
+    inset: 35vh auto auto 50%;
+    margin-left: -15vh;
+    position: absolute;
+    width: 30vh;
+}
+
+.glyphHighlight {
+    fill: var(--dish-on-surface);
+    opacity: 0.55;
 }
 
 .streamStage {
@@ -51,10 +58,9 @@ body {
 }
 
 .streamOverlay {
-    background: rgb(14 17 22 / 82%);
-    border: 1px solid rgb(232 237 242 / 14%);
+    background: var(--dish-scrim);
+    border: 1px solid var(--dish-outline);
     border-radius: 10px;
-    color: #e8edf2;
     contain: layout paint;
     display: flex;
     flex-direction: column;
@@ -94,9 +100,8 @@ body {
 }
 
 .overlayBadge {
-    background: rgb(232 237 242 / 12%);
+    background: var(--dish-control-fill);
     border-radius: 4px;
-    color: #e8edf2;
     font-family: 'Roboto Mono', monospace;
     font-size: 1.4vh;
     line-height: 1.2;
@@ -110,7 +115,6 @@ body {
 }
 
 .overlayLine {
-    color: #c5d0dc;
     font-family: 'Roboto Mono', monospace;
     font-size: 1.5vh;
     line-height: 1.3;
@@ -130,13 +134,23 @@ body {
 }
 
 .brandSubtitle {
-    color: #8b98a8;
+    color: var(--dish-muted);
     font-size: 3vh;
 }
 
 .status {
+    font-size: 5vh;
+    inset: 70vh 5vw auto;
+    line-height: 1.3;
+    position: absolute;
+    text-align: center;
+}
+
+.report > .status {
     font-size: 3.4vh;
     overflow-wrap: anywhere;
+    position: static;
+    text-align: start;
 }
 
 .rows {
@@ -160,7 +174,7 @@ body {
 }
 
 .rowLabel {
-    color: #8b98a8;
+    color: var(--dish-muted);
     flex: 0 0 13ch;
     white-space: nowrap;
 }
@@ -175,6 +189,13 @@ body {
 }
 
 .footer {
-    color: #8b98a8;
+    color: var(--dish-muted);
     font-size: 1.8vh;
+}
+
+.screen[hidden],
+.streamStage[hidden],
+.streamOverlay[hidden],
+.screen:not([hidden]) ~ .streamOverlay {
+    display: none;
 }

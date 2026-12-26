@@ -7,7 +7,7 @@ import {
 } from '../domain/reportTarget';
 import type { ProbeRunner } from '../probe/runProbe';
 import { summarizeOutcome } from '../probe/summary';
-import type { ScreenRenderer } from '../ui/screen';
+import type { ProbeScreenRenderer } from '../ui/probeScreen';
 
 export interface PageLocation {
     readonly replace: (url: string) => void;
@@ -17,7 +17,7 @@ export interface PageLocation {
 export interface ProbePageDependencies {
     readonly encode: (report: CapabilityReport) => Promise<EncodedReport>;
     readonly location: PageLocation;
-    readonly renderer: ScreenRenderer;
+    readonly renderer: ProbeScreenRenderer;
     readonly runProbe: ProbeRunner;
     readonly version: string;
 }

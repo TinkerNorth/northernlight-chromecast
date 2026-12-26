@@ -5,6 +5,7 @@ playwright-report/
 package-lock.json
 .github/workflows/_security.yml
 LICENSE.md
+src/css/dish-tokens.css
 scripts/*.py
 scripts/*.sh
 __pycache__/

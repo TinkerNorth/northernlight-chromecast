@@ -2,13 +2,13 @@ import {
     isStreamEffect,
     type ReceiverCoreEffect,
     type ReceiverEffect,
+    type ReceiverEvent,
     type TimerName
 } from '../domain/receiverState';
 import { buildStatusMessage, deriveStatus } from '../domain/receiverView';
 import { describeError } from '../domain/report';
 import { createProbeCancelController } from '../probe/cancel';
 import type { ProbeCancelController } from '../probe/runProbe';
-import { summarizeOutcome } from '../probe/summary';
 import { attempt, send, type ReceiverRuntime } from './receiverRuntime';
 import { executeStreamEffect } from './receiverStreamEffects';
 
@@ -45,8 +45,9 @@ function armTimer(
 
 /**
  * Run one probe: it starts a microtask after it was requested, so a receiver
- * that stops at once never starts it, and it reports its sections and its
- * result to the machine as events.
+ * that stops at once never starts it, and it reports its result to the machine
+ * as an event. A cancelled run reports nothing: by the time it settles, the
+ * machine may be waiting for another.
  * @param rt - Receiver runtime.
  * @param controller - Cancellation controller for this run.
  * @returns A promise that settles once the run has been reported.
@@ -57,24 +58,22 @@ async function runProbeOnce(
 ): Promise<void> {
     await Promise.resolve();
 
-    if (rt.state.lifecycle === 'stopped') {
+    if (controller.signal.isCancelled()) {
         return;
     }
 
-    rt.dispatch({ type: 'ProbeRunStarted' });
+    let result: ReceiverEvent;
 
     try {
-        const report = await rt.runProbe((name, outcome) => {
-            rt.dispatch({
-                label: name,
-                text: summarizeOutcome(outcome),
-                type: 'ProbeSectionReported'
-            });
-        }, controller.signal);
+        const report = await rt.runProbe(() => undefined, controller.signal);
 
-        rt.dispatch({ report, type: 'ProbeSucceeded' });
+        result = { report, type: 'ProbeSucceeded' };
     } catch (error) {
-        rt.dispatch({ message: describeError(error), type: 'ProbeFailed' });
+        result = { message: describeError(error), type: 'ProbeFailed' };
+    }
+
+    if (!controller.signal.isCancelled()) {
+        rt.dispatch(result);
     }
 }
 
@@ -123,11 +122,7 @@ export function executeEffect(
             send(
                 rt,
                 effect.senderId,
-                buildStatusMessage(
-                    deriveStatus(rt.state),
-                    rt.version,
-                    effect.requestId
-                )
+                buildStatusMessage(deriveStatus(rt.state), rt, effect.requestId)
             );
             break;
         case 'Send':

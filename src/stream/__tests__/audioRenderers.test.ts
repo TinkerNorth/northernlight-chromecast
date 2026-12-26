@@ -73,6 +73,48 @@ describe('createWebCodecsAudioPipeline', () => {
         ).toThrow('AudioDecoder is not supported on this device');
     });
 
+    test.each([
+        ['in the middle of their range', 1000],
+        ['across their wrap', 0xfffffffe],
+        ['from beyond half their range', 0x90000000]
+    ])(
+        'decodes packets in the order of their ids and spaces them by the gap, %s',
+        async (_name, first) => {
+            const env = createFakeStreamEnv();
+            const pipeline = createWebCodecsAudioPipeline(
+                'webaudio',
+                env.scope,
+                createFakeStage().port,
+                createClockSync()
+            );
+            const push = (offset: number): void => {
+                pipeline.pushPacket(
+                    makePacket({
+                        frameId: (first + offset) >>> 0,
+                        // No host time: the gap between the ids is all there is.
+                        hostCaptureMs: -1
+                    }),
+                    1000
+                );
+            };
+
+            push(0);
+            await flush();
+            push(1);
+            push(4);
+            push(3);
+
+            const times = env.encodedAudioChunks.map(
+                (chunk) => chunk.timestamp
+            );
+            const step = Number(times[1]);
+
+            expect(step).toBeGreaterThan(0);
+            expect(times).toEqual([0, step, 4 * step]);
+            expect(pipeline.getMetrics().audioFramesDropped).toBe(1);
+        }
+    );
+
     test('handles DESC caching/reconfig, Opus/AAC/ADTS fallbacks, keyframe-first, monotonic timestamps and guaranteed AudioData.close()', async () => {
         const env = createFakeStreamEnv({
             audioContextOutputLatency: 0.02
@@ -535,11 +577,23 @@ describe('createWebCodecsAudioPipeline', () => {
         expect(unsyncedOut.closedCount()).toBe(1);
         expect(pipeline.getMetrics().audioArrivalE2eP50Ms).toBeNull();
 
-        decoder?.emitError(new Error('decoder fault'));
-        expect(pipeline.getMetrics().audioError).toBe('decoder fault');
-        pipeline.pushPacket(makePacket({ frameId: 99 }), 300);
+        // Exhaust MAX_AUDIO_DECODER_RECOVERIES (5) so the 6th error fails permanently.
+        for (let errIdx = 0; errIdx < 6; errIdx += 1) {
+            env.audioDecoders[env.audioDecoders.length - 1]?.emitError(
+                new Error('decoder fault')
+            );
+        }
 
-        decoder?.setState('closed');
+        expect(pipeline.getMetrics().audioError).toBe('decoder fault');
+        expect(env.audioDecoders).toHaveLength(6);
+
+        const chunksBeforeFailedPush = env.encodedAudioChunks.length;
+
+        pipeline.pushPacket(makePacket({ frameId: 99 }), 300);
+        await flush();
+        expect(env.encodedAudioChunks).toHaveLength(chunksBeforeFailedPush);
+
+        env.audioDecoders[env.audioDecoders.length - 1]?.setState('closed');
         pipeline.destroy();
 
         const resolveHolder: {
@@ -585,5 +639,236 @@ describe('createWebCodecsAudioPipeline', () => {
         rejectHolder.reject?.(new Error('late reject'));
         await flush();
         expect(midRejectPipeline.getMetrics().audioError).toBeNull();
+    });
+
+    test('self-heals after transient AudioDecoder errors, preserves explicit DESC and ignores stale decoder callbacks', async () => {
+        const env = createFakeStreamEnv();
+        const pipeline = createWebCodecsAudioPipeline(
+            'webaudio',
+            env.scope,
+            createFakeStage().port,
+            createClockSync()
+        );
+        const desc = new Uint8Array([0x11, 0x90]);
+
+        pipeline.pushPacket(
+            makePacket({
+                channels: 2,
+                codec: DHWA_CODEC_ID.AAC,
+                flags: DHWA_FLAG.DESC,
+                frameId: 0,
+                payload: desc
+            }),
+            1000
+        );
+        pipeline.pushPacket(
+            makePacket({
+                channels: 2,
+                codec: DHWA_CODEC_ID.AAC,
+                flags: DHWA_FLAG.KEY,
+                frameId: 1,
+                hostCaptureMs: 5000,
+                payload: new Uint8Array([0x21, 0x01])
+            }),
+            1005
+        );
+        await flush();
+
+        const firstDecoder = env.audioDecoders[0];
+
+        expect(firstDecoder?.configs).toHaveLength(1);
+        expect(env.encodedAudioChunks).toHaveLength(1);
+
+        // Transient error closes decoder #1, spawns decoder #2 and records audioError until reconfigured.
+        firstDecoder?.emitError(new Error('transient audio fault'));
+        expect(firstDecoder?.closedCount()).toBe(1);
+        expect(env.audioDecoders).toHaveLength(2);
+        expect(pipeline.getMetrics().audioError).toBe('transient audio fault');
+
+        // Stale output and stale error from replaced decoder #1 are closed/ignored.
+        const staleAudio = createFakeAudioData(0);
+
+        firstDecoder?.emitOutput(staleAudio);
+        firstDecoder?.emitError(new Error('stale fault'));
+        expect(staleAudio.closedCount()).toBe(1);
+        expect(env.audioDecoders).toHaveLength(2);
+        expect(pipeline.getMetrics().audioFramesDecoded).toBe(0);
+
+        // Next packet reconfigures decoder #2 with the cached explicit DESC, resets timestamp anchor to 0 and clears audioError.
+        pipeline.pushPacket(
+            makePacket({
+                channels: 2,
+                codec: DHWA_CODEC_ID.AAC,
+                flags: 0,
+                frameId: 2,
+                hostCaptureMs: 5020,
+                payload: new Uint8Array([0x21, 0x02])
+            }),
+            1025
+        );
+        await flush();
+
+        const secondDecoder = env.audioDecoders[1];
+
+        expect(secondDecoder?.configs).toHaveLength(1);
+        expect([...(secondDecoder?.configs[0]?.description ?? [])]).toEqual([
+            0x11, 0x90
+        ]);
+        expect(pipeline.getMetrics().audioError).toBeNull();
+        expect(env.encodedAudioChunks[1]).toMatchObject({
+            timestamp: 0,
+            type: 'key'
+        });
+
+        const recovered = createFakeAudioData(0);
+
+        secondDecoder?.emitOutput(recovered);
+        expect(recovered.closedCount()).toBe(1);
+        expect(pipeline.getMetrics().audioFramesDecoded).toBe(1);
+
+        pipeline.destroy();
+        secondDecoder?.emitError(new Error('late error after destroy'));
+        expect(env.audioDecoders).toHaveLength(2);
+    });
+
+    test('forgives past AudioDecoder errors after 10 s of healthy decoding, and fails on 6 errors without 10 s between them', async () => {
+        const longEnv = createFakeStreamEnv();
+        const longPipeline = createWebCodecsAudioPipeline(
+            'webaudio',
+            longEnv.scope,
+            createFakeStage().port,
+            createClockSync()
+        );
+        let frameId = 1;
+
+        for (let hour = 0; hour < 12; hour += 1) {
+            longEnv.audioDecoders[longEnv.audioDecoders.length - 1]?.emitError(
+                new Error(`hourly fault ${hour}`)
+            );
+            longPipeline.pushPacket(makePacket({ frameId }), 1000 + frameId);
+            frameId += 1;
+            await flush();
+
+            const active =
+                longEnv.audioDecoders[longEnv.audioDecoders.length - 1];
+
+            active?.emitOutput(createFakeAudioData(0));
+            longEnv.advanceTime(10_000);
+            active?.emitOutput(createFakeAudioData(20_000));
+        }
+
+        expect(longEnv.audioDecoders).toHaveLength(13);
+        expect(longPipeline.getMetrics().audioError).toBeNull();
+        expect(longPipeline.getMetrics().audioFramesDecoded).toBe(24);
+        longPipeline.destroy();
+
+        // Six errors with < 10 s of healthy audio between them permanently stops recovery.
+        const rapidEnv = createFakeStreamEnv();
+        const rapidPipeline = createWebCodecsAudioPipeline(
+            'webaudio',
+            rapidEnv.scope,
+            createFakeStage().port,
+            createClockSync()
+        );
+
+        for (let err = 0; err < 6; err += 1) {
+            rapidEnv.audioDecoders[
+                rapidEnv.audioDecoders.length - 1
+            ]?.emitError(new Error(`rapid fault ${err}`));
+            rapidPipeline.pushPacket(makePacket({ frameId: err + 1 }), 1000);
+            await flush();
+
+            if (err < 5) {
+                const active =
+                    rapidEnv.audioDecoders[rapidEnv.audioDecoders.length - 1];
+
+                active?.emitOutput(createFakeAudioData(0));
+                rapidEnv.advanceTime(9999);
+                active?.emitOutput(createFakeAudioData(20_000));
+            }
+        }
+
+        expect(rapidEnv.audioDecoders).toHaveLength(6);
+        expect(rapidPipeline.getMetrics().audioError).toBe('rapid fault 5');
+        rapidPipeline.destroy();
+    });
+
+    test('invalidates in-flight audio config on recovery and marks failed if recovery decoder construction throws', async () => {
+        const resolvers: ((v: { supported: boolean }) => void)[] = [];
+        const env = createFakeStreamEnv({
+            audioIsConfigSupported: async () =>
+                new Promise((resolve) => {
+                    resolvers.push(resolve);
+                })
+        });
+        const pipeline = createWebCodecsAudioPipeline(
+            'webaudio',
+            env.scope,
+            createFakeStage().port,
+            createClockSync()
+        );
+
+        pipeline.pushPacket(makePacket({ frameId: 1 }), 100);
+        // Error fires while gen 0 isConfigSupported is still pending.
+        env.audioDecoders[0]?.emitError(new Error('mid-config fault'));
+        expect(pipeline.getMetrics().audioFramesDropped).toBe(1);
+        expect(env.audioDecoders).toHaveLength(2);
+
+        // Start a fresh config on decoder #2, then resolve stale gen 0 first.
+        pipeline.pushPacket(makePacket({ frameId: 2 }), 120);
+        resolvers[0]?.({ supported: true });
+        await flush();
+        expect(env.audioDecoders[1]?.configs).toEqual([]);
+
+        resolvers[1]?.({ supported: true });
+        await flush();
+        expect(env.audioDecoders[1]?.configs).toHaveLength(1);
+        expect(env.encodedAudioChunks).toHaveLength(1);
+        pipeline.destroy();
+
+        // Recovery fails gracefully when AudioDecoder constructor throws on respawn.
+        const spawnEnv = createFakeStreamEnv();
+        const RealCtor = spawnEnv.scope.AudioDecoder;
+        let constructs = 0;
+
+        /**
+         * AudioDecoder stand-in that succeeds on the initial construct and throws on respawn.
+         * @param init - Decoder callbacks.
+         * @returns Fake AudioDecoder on first construction.
+         */
+        function FlakyAudioDecoderCtor(init: unknown): unknown {
+            constructs += 1;
+
+            if (constructs > 1) {
+                throw new Error('respawn failed');
+            }
+
+            if (typeof RealCtor !== 'function') {
+                throw new Error('missing fake AudioDecoder');
+            }
+
+            return Reflect.construct(RealCtor, [init]);
+        }
+
+        const FlakyAudioDecoder = Object.assign(FlakyAudioDecoderCtor, {
+            isConfigSupported: async (): Promise<{
+                readonly supported: boolean;
+            }> => Promise.resolve({ supported: true })
+        });
+        const flakyPipeline = createWebCodecsAudioPipeline(
+            'webaudio',
+            { ...spawnEnv.scope, AudioDecoder: FlakyAudioDecoder },
+            createFakeStage().port,
+            createClockSync()
+        );
+
+        expect(() => {
+            spawnEnv.audioDecoders[0]?.emitError(new Error('first fault'));
+        }).not.toThrow();
+        expect(flakyPipeline.getMetrics().audioError).toBe('respawn failed');
+        flakyPipeline.pushPacket(makePacket({ frameId: 1 }), 100);
+        await flush();
+        expect(spawnEnv.encodedAudioChunks).toEqual([]);
+        flakyPipeline.destroy();
     });
 });

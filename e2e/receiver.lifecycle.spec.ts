@@ -1,6 +1,5 @@
 import { expect, test } from '@playwright/test';
 import { DISH_NAMESPACE } from '../src/domain/protocol';
-import { SECTION_NAMES } from '../src/domain/report';
 import { SENDER_GRACE_MS } from '../src/domain/senderPresence';
 import { attachPageGuards, CAF_SDK_URL } from './support/server';
 import type { ExpectedCapabilities } from './receiver.helpers';
@@ -15,7 +14,7 @@ import {
 
 useReceiverServer();
 
-test('starts CAF on the Dish Cast namespace before start, registers listeners first and shows Ready', async ({
+test('starts CAF on the Dish Cast namespace before start, registers listeners first and shows the glyph without a line', async ({
     page
 }) => {
     const guards = await openReceiver(page);
@@ -46,10 +45,8 @@ test('starts CAF on the Dish Cast namespace before start, registers listeners fi
         window.__testCast?.emit('ready', {});
     });
 
-    await expect(page.locator('#status')).toHaveText('Ready');
-    await expect(page.locator('#version')).toHaveText(
-        /^Dish Cast receiver \d+\.\d+\.\d+/u
-    );
+    await expect(page.locator('#screen svg.glyph')).toBeVisible();
+    await expect(page.locator('#status')).toBeEmpty();
     expect(
         guards.requestedUrls.filter((url) =>
             /\/assets\/(?:runProbe|streamEngine)-[^/]+\.js$/u.test(url)
@@ -151,8 +148,11 @@ test('answers PING and overlapping PROBE requests from two senders within CAF pa
         }
     }
 
-    await expect(page.locator('#rows > li')).toHaveCount(SECTION_NAMES.length);
-    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator('#screen svg.glyph')).toBeVisible();
+    await expect(page.locator('#status')).toBeEmpty();
+    expect(
+        await page.evaluate(() => window.__testCast?.applicationStates())
+    ).toEqual(['']);
 
     await page.evaluate((namespace) => {
         window.__testCast?.deliver(namespace, 'sender-1', {
@@ -178,7 +178,7 @@ test('answers PING and overlapping PROBE requests from two senders within CAF pa
         namespace: DISH_NAMESPACE,
         senderId: 'sender-1'
     });
-    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator('#status')).toBeEmpty();
     expect(
         guards.requestedUrls.some((url) =>
             /\/assets\/runProbe-[^/]+\.js$/u.test(url)
@@ -331,24 +331,32 @@ test('unregisters all listeners on pagehide', async ({ page }) => {
     guards.assertClean();
 });
 
-test('displays version and failure status without uncaught page errors when CAF SDK fails to load', async ({
+const FAILURE = 'Cast receiver framework did not load';
+
+test('shows the glyph and says it cannot show the screen, and leaves the error with its stack to the console, when CAF SDK fails to load', async ({
     page
 }) => {
     const { baseUrl } = activeServer();
     const guards = attachPageGuards(page, baseUrl, [CAF_SDK_URL]);
+    const thrown = page.waitForEvent('pageerror', { timeout: 5000 });
 
     await page.route(CAF_SDK_URL, async (route) => {
         await route.abort();
     });
     await page.goto(`${baseUrl}/index.html`);
 
-    await expect(page.locator('#version')).toHaveText(
-        /^Dish Cast receiver \d+\.\d+\.\d+/u
-    );
+    await expect(page.locator('#screen svg.glyph')).toBeVisible();
     await expect(page.locator('#status')).toHaveText(
-        'Receiver failed to start: Cast receiver framework did not load'
+        "Couldn't show the screen"
     );
+    await expect(page.locator('body')).not.toContainText(FAILURE);
+
+    const { message, stack } = await thrown;
+
+    expect(message).toBe(FAILURE);
+    expect(stack).toContain('/assets/index-');
     guards.assertClean({
-        allowedConsoleErrorPrefixes: ['Failed to load resource:']
+        allowedConsoleErrorPrefixes: ['Failed to load resource:'],
+        expectedPageErrors: [FAILURE]
     });
 });

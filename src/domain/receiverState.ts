@@ -15,7 +15,8 @@ export const MAX_PROBE_WAITERS = 16;
 
 /**
  * The sender waits six seconds for the offer and six more for the connection,
- * so the receiver never gives up on a starting stream before its sender does.
+ * so the receiver does not give up first. That holds for every start after an
+ * ending: one that repeats a start still waiting has what is left of its time.
  */
 export const STREAM_START_TIMEOUT_MS = 12_000;
 
@@ -24,14 +25,7 @@ export const STREAM_STALL_FAIL_AFTER_MS = 15_000;
 
 export type ReceiverLifecycle = 'created' | 'ready' | 'starting' | 'stopped';
 
-export type ProbeStatus = 'idle' | 'pending' | 'running';
-
 export type TimerName = 'leave' | 'stall' | 'start';
-
-export interface ProbeRow {
-    readonly label: string;
-    readonly text: string;
-}
 
 export interface ProbeWaiter {
     readonly requestId: string | null;
@@ -55,10 +49,10 @@ export interface ReceiverState {
     readonly cachedReport: CapabilityReport | null;
     readonly generation: number;
     readonly lifecycle: ReceiverLifecycle;
-    readonly probe: ProbeStatus;
-    readonly probeRows: readonly ProbeRow[];
+    readonly probe: 'idle' | 'running';
     readonly probeWaiters: readonly ProbeWaiter[];
     readonly session: StreamSessionState | null;
+    /** While set, the TV says why and the leave timer runs: only a start ends that. */
     readonly streamFailure: StreamFailure | null;
 }
 
@@ -100,14 +94,6 @@ export type ReceiverWorkEvent =
           readonly type: 'ProbeFailed';
       }
     | {
-          readonly type: 'ProbeRunStarted';
-      }
-    | {
-          readonly label: string;
-          readonly text: string;
-          readonly type: 'ProbeSectionReported';
-      }
-    | {
           readonly report: CapabilityReport;
           readonly type: 'ProbeSucceeded';
       }
@@ -118,8 +104,10 @@ export type ReceiverWorkEvent =
       }
     | {
           readonly generation: number;
-          readonly type:
-              'StreamRendering' | 'StreamStallTimedOut' | 'StreamStartTimedOut';
+          readonly type: 'StreamRendering' | 'StreamStallTimedOut';
+      }
+    | {
+          readonly type: 'StreamStartTimedOut';
       }
     | {
           readonly generation: number;
@@ -134,8 +122,6 @@ export type ReceiverEvent = ReceiverSystemEvent | ReceiverWorkEvent;
 const WORK_EVENT_TYPES: Readonly<Record<ReceiverWorkEvent['type'], true>> =
     Object.freeze({
         ProbeFailed: true,
-        ProbeRunStarted: true,
-        ProbeSectionReported: true,
         ProbeSucceeded: true,
         StreamHealthChanged: true,
         StreamRendering: true,
@@ -262,7 +248,6 @@ export interface Reduction {
     readonly state: ReceiverState;
 }
 
-const NO_ROWS: readonly ProbeRow[] = Object.freeze([]);
 const NO_WAITERS: readonly ProbeWaiter[] = Object.freeze([]);
 
 export const INITIAL_RECEIVER_STATE: ReceiverState = Object.freeze({
@@ -270,7 +255,6 @@ export const INITIAL_RECEIVER_STATE: ReceiverState = Object.freeze({
     generation: 0,
     lifecycle: 'created',
     probe: 'idle',
-    probeRows: NO_ROWS,
     probeWaiters: NO_WAITERS,
     session: null,
     streamFailure: null

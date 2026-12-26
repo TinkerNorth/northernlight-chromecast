@@ -1,6 +1,8 @@
 import { decodeDhwaPacket } from '../domain/dhwa';
 import { parseMetaChannelMessage } from '../domain/webrtcStats';
 import { toBinaryBytes } from './guards';
+import { takeRemoteChannels } from './peerControl';
+import { FRAME_CHECK_INTERVAL_MS } from './sessionHealth';
 import type { StreamDataChannelLike } from './types';
 import type { WebRtcSessionCore } from './webrtcSessionCore';
 
@@ -39,32 +41,45 @@ function sendMetaPing(
 }
 
 /**
- * Feed the liveness check from the steady meta ping tick: the frames the
- * video element has taken so far and the pings the sender has answered. It
- * reads counters that already exist, a couple of times a second, away from
- * the frame path. Only an open meta channel can tell that the sender went
- * quiet.
+ * Feed the liveness check: the frames the video element has taken so far and
+ * the pings the sender has answered. It reads counters that already exist, a
+ * couple of times a second, away from the frame path.
  * @param core - WebRTC session core.
- * @param channel - Meta DataChannel.
+ * @param uncounted - Frame count of a browser that counts none, or that has
+ * a counter which stays at zero.
  */
-function observeLink(
-    core: WebRtcSessionCore,
-    channel: StreamDataChannelLike
-): void {
-    if (core.state.stopped || channel.readyState !== 'open') {
-        return;
-    }
+function observeLink(core: WebRtcSessionCore, uncounted: number): void {
+    const frames = core.video.getPlaybackQuality()?.totalVideoFrames ?? 0;
 
     core.health.observeLiveness(
-        core.video.getPlaybackQuality()?.totalVideoFrames ?? 0,
+        frames === 0 ? uncounted : frames,
         core.clockSync.totalSamples(),
-        core.scope.performance.now()
+        core.scope.performance.now(),
+        core.request.frameKeepalive
+    );
+}
+
+/**
+ * Check twice a second, from the first picture on, that the frames the sender
+ * promised keep arriving, whether or not a meta channel is open. A browser
+ * that counts no frames cannot tell, so it never calls the link lost.
+ * @param core - WebRTC session core.
+ */
+export function startFrameCheck(core: WebRtcSessionCore): void {
+    core.intervals.push(
+        core.scope.setInterval(() => {
+            if (core.state.rendered) {
+                observeLink(core, Number.NaN);
+            }
+        }, FRAME_CHECK_INTERVAL_MS)
     );
 }
 
 /**
  * Schedule the initial ping burst plus the steady ping interval for a
- * channel; the steady interval also runs the liveness check.
+ * channel. The steady interval also runs the liveness check, unless the sender
+ * promised frames: then the frame check does. Only an open meta channel can
+ * tell from pings that the sender went quiet.
  * @param core - WebRTC session core.
  * @param channel - Open meta DataChannel.
  */
@@ -86,10 +101,13 @@ function startMetaPings(
         );
     }
 
-    core.pingIntervals.push(
+    core.intervals.push(
         scope.setInterval(() => {
             sendMetaPing(core, channel);
-            observeLink(core, channel);
+
+            if (!core.request.frameKeepalive && channel.readyState === 'open') {
+                observeLink(core, 0);
+            }
         }, META_PING_INTERVAL_MS)
     );
 }
@@ -184,37 +202,27 @@ function attachAudioChannel(
 }
 
 /**
- * Create the unreliable local meta (and optional audio) DataChannels and
- * accept remote channels with the same labels.
+ * Create the unreliable local meta (and optional audio) DataChannels and take
+ * one remote channel of each kind.
  * @param core - WebRTC session core.
  */
 export function attachSessionChannels(core: WebRtcSessionCore): void {
     const { pc } = core;
+    const attachMeta = (channel: StreamDataChannelLike): void => {
+        attachMetaChannel(core, channel);
+    };
+    const attachAudio = (channel: StreamDataChannelLike): void => {
+        attachAudioChannel(core, channel);
+    };
+    const remote = new Map([['meta', attachMeta]]);
+    const unordered = { maxRetransmits: 0, ordered: false };
 
-    attachMetaChannel(
-        core,
-        pc.createDataChannel('meta', { maxRetransmits: 0, ordered: false })
-    );
+    attachMeta(pc.createDataChannel('meta', unordered));
 
     if (core.useDcAudio) {
-        attachAudioChannel(
-            core,
-            pc.createDataChannel('audio', {
-                maxRetransmits: 0,
-                ordered: false
-            })
-        );
+        attachAudio(pc.createDataChannel('audio', unordered));
+        remote.set('audio', attachAudio);
     }
 
-    pc.ondatachannel = (event): void => {
-        if (core.state.stopped) {
-            return;
-        }
-
-        if (event.channel.label === 'meta') {
-            attachMetaChannel(core, event.channel);
-        } else if (event.channel.label === 'audio' && core.useDcAudio) {
-            attachAudioChannel(core, event.channel);
-        }
-    };
+    takeRemoteChannels(pc, core.state, remote);
 }

@@ -4,8 +4,9 @@ import { gzipSync } from 'node:zlib';
 import { expect, test } from '@playwright/test';
 import { DIST_DIR } from './support/server';
 
-const MAX_TOTAL_ASSET_GZIP_BYTES = 36 * 1024;
+const MAX_TOTAL_ASSET_GZIP_BYTES = 38 * 1024;
 const MAX_RECEIVER_COLD_BOOT_GZIP_BYTES = 12 * 1024;
+const MAX_RECEIVER_HTML_GZIP_BYTES = 2 * 1024;
 
 /**
  * Recursively collect every file path under a directory in sorted order.
@@ -88,6 +89,12 @@ test('keeps total gzipped JS+CSS within budget and emits zero modulepreload poly
     }
 
     expect(totalGzipBytes).toBeLessThanOrEqual(MAX_TOTAL_ASSET_GZIP_BYTES);
+});
+
+test('keeps the receiver page with its inline glyph within budget', () => {
+    expect(
+        gzipByteLength(readFileSync(join(DIST_DIR, 'index.html')))
+    ).toBeLessThanOrEqual(MAX_RECEIVER_HTML_GZIP_BYTES);
 });
 
 test('keeps receiver HTML non-blocking with matching non-CORS preconnect, deferred CAF SDK and lazy-loaded probe + stream chunks', () => {

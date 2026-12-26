@@ -2,6 +2,12 @@ import type { CapabilityReport } from './report';
 
 export const DISH_NAMESPACE = 'urn:x-cast:com.tinkernorth.dish';
 
+/**
+ * Version of this JSON protocol, sent in every STATUS. CONTRIBUTING.md says
+ * when it rises.
+ */
+export const PROTOCOL_VERSION = 1;
+
 const ID_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/u;
 const MAX_CANDIDATE_CHARS = 2048;
 const MAX_HINT_MS = 4000;
@@ -53,13 +59,19 @@ export type StreamStage = 'live' | 'stalled' | 'starting';
 export type StreamFailureReason =
     | 'connection-failed'
     | 'decoder-failed'
+    | 'sender-failed'
     | 'stall-timeout'
     | 'start-failed'
     | 'start-timeout'
     | 'unsupported';
 
 export type StreamHealth =
-    'connection-failed' | 'decoder-failed' | 'live' | 'stalled';
+    | 'connection-failed'
+    | 'decoder-failed'
+    | 'live'
+    | 'stalled'
+    | 'start-failed'
+    | 'unsupported';
 
 export type ErrorCode =
     | 'engine-error'
@@ -70,6 +82,12 @@ export type ErrorCode =
     | 'probe-failed'
     | 'start-failed'
     | 'unsupported';
+
+/** The screen in physical pixels. */
+export interface DisplaySize {
+    readonly height: number;
+    readonly width: number;
+}
 
 export interface StreamStatus {
     readonly mode: StreamMode;
@@ -85,13 +103,21 @@ export interface StreamFailure {
 
 export interface SimpleCommand {
     readonly requestId: string | null;
-    readonly type: 'PING' | 'PROBE' | 'STOP' | 'STREAM_STATS' | 'STREAM_STOP';
+    readonly type: 'PING' | 'PROBE' | 'STREAM_STATS' | 'STREAM_STOP';
+}
+
+export interface StopCommand {
+    /** Why the sender ends it; null for no reason or one not known here. */
+    readonly reason: 'failed' | null;
+    readonly requestId: string | null;
+    readonly type: 'STOP';
 }
 
 export interface StreamStartCommand {
     readonly audio: boolean;
     readonly audioRender: WebCodecsAudioRenderMode;
     readonly dcAudio: boolean;
+    readonly frameKeepalive: boolean;
     readonly hintMs: number | null;
     readonly mode: StreamMode;
     readonly overlay: StreamOverlayMode;
@@ -127,6 +153,7 @@ export interface StreamIceCommand {
 
 export type IncomingCommand =
     | SimpleCommand
+    | StopCommand
     | StreamAnswerCommand
     | StreamIceCommand
     | StreamStartCommand
@@ -168,6 +195,7 @@ export interface WebRtcMediaMetrics {
     readonly audioPacketsReceived: number | null;
     readonly audioPlayoutDelayMs: number | null;
     readonly audioRender: ResolvedAudioRenderMode | null;
+    readonly channelsRefused: number;
     readonly codec: string | null;
     readonly decodeMs: number | null;
     readonly e2eMinMs: number | null;
@@ -201,6 +229,7 @@ export interface WebCodecsDcMetrics {
     readonly audioFramesDropped: number;
     readonly audioOutputLatencyMs: number | null;
     readonly audioRender: ResolvedAudioRenderMode | null;
+    readonly channelsRefused: number;
     readonly codec: string | null;
     readonly decodeP50Ms: number | null;
     readonly decodeP95Ms: number | null;
@@ -254,7 +283,9 @@ export type OutgoingMessage =
           readonly type: 'ERROR';
       }
     | {
+          readonly display: DisplaySize | null;
           readonly phase: ReceiverPhase;
+          readonly protocol: number;
           readonly requestId: string | null;
           readonly stream: StreamStatus | null;
           readonly streamFailure: StreamFailure | null;
@@ -530,6 +561,13 @@ const DC_AUDIO_FIELD: OptionalField<boolean> = Object.freeze({
     key: 'dcAudio'
 });
 
+const FRAME_KEEPALIVE_FIELD: OptionalField<boolean> = Object.freeze({
+    error: 'frameKeepalive must be a boolean',
+    fallback: false,
+    isValid: isBoolean,
+    key: 'frameKeepalive'
+});
+
 const HINT_MS_FIELD: OptionalField<number | null> = Object.freeze({
     error: 'hintMs must be a finite number between 0 and 4000',
     fallback: null,
@@ -666,10 +704,17 @@ function readStreamStartOptions(
         return VIDEO_SYNC_DELAY_FIELD.error;
     }
 
+    const frameKeepalive = readOptional(data, FRAME_KEEPALIVE_FIELD);
+
+    if (frameKeepalive === undefined) {
+        return FRAME_KEEPALIVE_FIELD.error;
+    }
+
     return {
         audio,
         audioRender,
         dcAudio,
+        frameKeepalive,
         hintMs,
         overlay,
         present,
@@ -711,6 +756,7 @@ function parseStreamStart(
             audio: options.audio,
             audioRender: options.audioRender,
             dcAudio: options.dcAudio,
+            frameKeepalive: options.frameKeepalive,
             hintMs: options.hintMs,
             mode,
             overlay: options.overlay,
@@ -872,12 +918,20 @@ export function parseCommand(data: unknown): ParsedCommand {
     if (
         type === 'PING' ||
         type === 'PROBE' ||
-        type === 'STOP' ||
         type === 'STREAM_STATS' ||
         type === 'STREAM_STOP'
     ) {
         return Object.freeze({
             command: Object.freeze({ requestId, type }),
+            ok: true
+        });
+    }
+
+    if (type === 'STOP') {
+        const reason = readOwn(data, 'reason') === 'failed' ? 'failed' : null;
+
+        return Object.freeze({
+            command: Object.freeze({ reason, requestId, type }),
             ok: true
         });
     }

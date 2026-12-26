@@ -83,27 +83,181 @@ describe('DHWC codec lookup', () => {
                 'avc1.64002a'
             ]);
 
-            const hvcc = new Uint8Array(13);
+            const makeHvcc = (opts: {
+                readonly compat?: number;
+                readonly constraints?: readonly number[];
+                readonly level: number;
+                readonly profileIdc: number;
+                readonly profileSpace?: number;
+                readonly tier?: 0 | 1;
+                readonly version?: number;
+            }): Uint8Array => {
+                const buf = new Uint8Array(13);
+                const view = new DataView(buf.buffer);
 
-            hvcc[0] = 1;
-            hvcc[12] = 150;
-            expect(deriveDhwcCodecCandidates(hevcSpec, hvcc)).toEqual([
+                buf[0] = opts.version ?? 1;
+                buf[1] =
+                    (((opts.profileSpace ?? 0) & 0x03) << 6) |
+                    (((opts.tier ?? 0) & 0x01) << 5) |
+                    (opts.profileIdc & 0x1f);
+                view.setUint32(2, opts.compat ?? 0, false);
+
+                for (const [idx, byte] of (opts.constraints ?? []).entries()) {
+                    buf[6 + idx] = byte;
+                }
+
+                buf[12] = opts.level;
+
+                return buf;
+            };
+
+            // Main profile, Main tier, level 5.0 (150), compat 0x60000000 -> reversed 6, constraints [0xB0].
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({
+                        compat: 0x6000_0000,
+                        constraints: [0xb0],
+                        level: 150,
+                        profileIdc: 1
+                    })
+                )
+            ).toEqual([
                 'hvc1.1.6.L150.B0',
                 'hvc1.1.6.L153.B0',
                 'hvc1.1.6.L120.90'
             ]);
 
-            const hvccZeroLevel = new Uint8Array(13);
-
-            hvccZeroLevel[0] = 1;
-            hvccZeroLevel[12] = 0;
-            expect(deriveDhwcCodecCandidates(hevcSpec, hvccZeroLevel)).toEqual([
+            // Main 10 profile, Main tier, level 5.1 (153), compat 0x20000000 -> reversed 4.
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({
+                        compat: 0x2000_0000,
+                        constraints: [0x90],
+                        level: 153,
+                        profileIdc: 2
+                    })
+                )
+            ).toEqual([
+                'hvc1.2.4.L153.90',
                 'hvc1.1.6.L153.B0',
                 'hvc1.1.6.L120.90'
             ]);
 
+            // Main 10 profile, High tier (H), level 5.1 (153).
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({
+                        compat: 0x2000_0000,
+                        constraints: [0xb0],
+                        level: 153,
+                        profileIdc: 2,
+                        tier: 1
+                    })
+                )
+            ).toEqual([
+                'hvc1.2.4.H153.B0',
+                'hvc1.1.6.L153.B0',
+                'hvc1.1.6.L120.90'
+            ]);
+
+            // Profile space A/B/C, bit-reversal LSB/MSB, multi-byte constraints with trailing zeros trimmed.
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({
+                        compat: 0x0000_0001,
+                        constraints: [0xb0, 0x00, 0x05, 0x00, 0x00, 0x00],
+                        level: 120,
+                        profileIdc: 4,
+                        profileSpace: 1,
+                        tier: 1
+                    })
+                )[0]
+            ).toBe('hvc1.A4.80000000.H120.B0.00.05');
+
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({
+                        compat: 0x8000_0000,
+                        constraints: [0x90, 0x01, 0x02, 0x03, 0x04, 0x0f],
+                        level: 120,
+                        profileIdc: 1,
+                        profileSpace: 2
+                    })
+                )[0]
+            ).toBe('hvc1.B1.1.L120.90.01.02.03.04.0F');
+
+            // All-zero constraints omit trailing dots; zero compat with valid profile formats as .0.
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({
+                        compat: 0,
+                        constraints: [],
+                        level: 120,
+                        profileIdc: 2,
+                        profileSpace: 3
+                    })
+                )[0]
+            ).toBe('hvc1.C2.0.L120');
+
+            // Zero profileIdc with non-zero compat flags is still valid; non-zero byteOffset works.
+            const rawWithOffset = new Uint8Array(16);
+
+            rawWithOffset.set(
+                makeHvcc({
+                    compat: 0x6000_0000,
+                    constraints: [0x90],
+                    level: 120,
+                    profileIdc: 0
+                }),
+                3
+            );
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    rawWithOffset.subarray(3, 16)
+                )[0]
+            ).toBe('hvc1.0.6.L120.90');
+
+            // Zero profileIdc and zero compat flags falls back to default candidates.
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({ compat: 0, level: 150, profileIdc: 0 })
+                )
+            ).toEqual(['hvc1.1.6.L153.B0', 'hvc1.1.6.L120.90']);
+
+            // Zero level falls back to default candidates.
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({
+                        compat: 0x6000_0000,
+                        level: 0,
+                        profileIdc: 1
+                    })
+                )
+            ).toEqual(['hvc1.1.6.L153.B0', 'hvc1.1.6.L120.90']);
+
             expect(
                 deriveDhwcCodecCandidates(hevcSpec, new Uint8Array([1, 2, 3]))
+            ).toEqual(['hvc1.1.6.L153.B0', 'hvc1.1.6.L120.90']);
+
+            expect(
+                deriveDhwcCodecCandidates(
+                    hevcSpec,
+                    makeHvcc({
+                        compat: 0x6000_0000,
+                        level: 150,
+                        profileIdc: 1,
+                        version: 2
+                    })
+                )
             ).toEqual(['hvc1.1.6.L153.B0', 'hvc1.1.6.L120.90']);
 
             expect(deriveDhwcCodecCandidates(vp9Spec, null)).toEqual([

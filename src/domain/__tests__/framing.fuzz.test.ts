@@ -20,10 +20,12 @@ import {
 import {
     chunkDhwcFrame,
     decodeDhwcChunk,
+    deriveDhwcCodecCandidates,
     DHWC_CODEC_ID,
     DHWC_FLAG,
     DHWC_HEADER_BYTES,
     encodeDhwcChunk,
+    lookupDhwcCodec,
     type DhwcChunkMessage
 } from '../dhwc';
 import { createFrameReassembler } from '../dhwcReassembly';
@@ -36,6 +38,8 @@ const PROTOTYPE_KEYS = objectPrototypeKeys();
 const OPUS_FRAME_DURATIONS_US = new Set([
     2500, 5000, 10_000, 20_000, 40_000, 60_000
 ]);
+const CODEC_CANDIDATE_PATTERN =
+    /^(?:avc1\.[0-9a-f]{6}|hvc1\.[ABC]?\d+\.[0-9A-F]+\.[LH]\d+(?:\.[0-9A-F]{2}){0,6}|vp09\.\d{2}\.\d{2}\.\d{2})$/u;
 
 /**
  * Mutate a valid packet: truncate, extend, flip bytes or overwrite a field
@@ -420,6 +424,44 @@ describe('binary DataChannel framing seeded fuzzing', () => {
                     new TextDecoder().decode(head.subarray(0, 8)),
                     label
                 ).toBe('OpusHead');
+            }
+        }
+    );
+
+    test.each(SEEDS)(
+        'deriveDhwcCodecCandidates always emits frozen, deduplicated valid codec strings for hostile avcC and hvcC bytes (seed %i)',
+        (seed) => {
+            const prng = createPrng(seed);
+            const specs = Object.values(DHWC_CODEC_ID)
+                .map(lookupDhwcCodec)
+                .filter((spec) => spec !== null);
+
+            for (let iteration = 0; iteration < ITERATIONS; iteration += 1) {
+                const label = `seed ${seed} iteration ${iteration}`;
+                const spec = prng.pick(specs);
+                const raw = prng.bytes(32);
+
+                if (raw.byteLength > 0 && prng.bool()) {
+                    raw[0] = 1;
+                }
+
+                const offset = prng.int(0, 4);
+                const backing = new Uint8Array(raw.byteLength + offset);
+
+                backing.set(raw, offset);
+
+                const desc = prng.bool() ? backing.subarray(offset) : null;
+                const candidates = labelled(label, () =>
+                    deriveDhwcCodecCandidates(spec, desc)
+                );
+
+                expect(Object.isFrozen(candidates), label).toBe(true);
+                expect(candidates.length, label).toBeGreaterThanOrEqual(2);
+                expect(new Set(candidates).size, label).toBe(candidates.length);
+
+                for (const candidate of candidates) {
+                    expect(candidate, label).toMatch(CODEC_CANDIDATE_PATTERN);
+                }
             }
         }
     );

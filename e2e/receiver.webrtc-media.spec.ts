@@ -12,12 +12,13 @@ import { DISH_NAMESPACE } from '../src/domain/protocol';
 import {
     openReceiver,
     sentMessages,
-    useReceiverServer
+    useReceiverServer,
+    expectClosed
 } from './receiver.helpers';
 
 useReceiverServer();
 
-test('streams live WebRTC Media over loopback PeerConnection, enforces ownership, reports STREAM_METRICS and restores UI on STREAM_STOP', async ({
+test('streams live WebRTC Media over loopback PeerConnection, enforces ownership, reports STREAM_METRICS and closes on STREAM_STOP', async ({
     page
 }) => {
     const guards = await openReceiver(page);
@@ -311,9 +312,7 @@ test('streams live WebRTC Media over loopback PeerConnection, enforces ownership
                 entry.message['requestId'] === 'media-stop'
         )
     ).toBe(true);
-    await expect(page.locator('#screen')).toBeVisible();
-    await expect(page.locator('#status')).toHaveText('Ready');
-    await expect(page.locator('#streamStage')).toBeHidden();
+    await expectClosed(page);
     guards.assertClean();
 });
 
@@ -703,7 +702,6 @@ test('streams hybrid webrtc-media video with dcAudio Opus DHWA over unordered au
                 entry.message['requestId'] === 'hybrid-sync'
         )
     ).toBe(true);
-    await expect(page.locator('#screen')).toBeVisible();
-    await expect(page.locator('#streamStage')).toBeHidden();
+    await expectClosed(page);
     guards.assertClean();
 });

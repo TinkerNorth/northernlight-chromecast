@@ -4,11 +4,13 @@ import {
     decodeDhwcChunk,
     DHWC_CODEC_ID,
     DHWC_FLAG,
-    encodeDhwcChunk
+    encodeDhwcChunk,
+    type DhwcChunkMessage
 } from '../dhwc';
 import {
     createFrameReassembler,
-    createKeyframeRequestGate
+    createKeyframeRequestGate,
+    type DhwcFrameReassembler
 } from '../dhwcReassembly';
 
 describe('createFrameReassembler', () => {
@@ -225,40 +227,140 @@ describe('createFrameReassembler', () => {
         expect(disabledTimeout.pruneExpired(5000)).toBe(0);
     });
 
-    test('passes single-chunk delta frames through without purging older pending frames', () => {
-        const reassembler = createFrameReassembler(8, 80);
-        const encode = (
-            frameId: number,
-            chunkCount: number,
-            chunkIdx: number
-        ): Uint8Array =>
-            encodeDhwcChunk(
-                {
-                    chunkCount,
-                    chunkIdx,
-                    codec: DHWC_CODEC_ID.VP9,
-                    flags: 0,
-                    frameId,
-                    hostDrawMs: frameId
-                },
-                new Uint8Array([frameId, chunkIdx])
-            );
-        const first = decodeDhwcChunk(encode(5, 2, 0));
-        const delta = decodeDhwcChunk(encode(9, 1, 0));
-        const second = decodeDhwcChunk(encode(5, 2, 1));
+    /**
+     * Build one chunk of a frame whose payload is its id.
+     * @param frameId - Frame id.
+     * @param part - Chunk index and chunk count.
+     * @param flags - Frame flags.
+     * @returns Decoded chunk.
+     */
+    function chunk(
+        frameId: number,
+        part: readonly [number, number] = [0, 1],
+        flags = 0
+    ): DhwcChunkMessage {
+        const payload = Uint8Array.of(frameId % 256);
 
-        if (first === null || delta === null || second === null) {
-            throw new Error('expected valid chunks');
+        return {
+            chunkCount: part[1],
+            chunkIdx: part[0],
+            codec: DHWC_CODEC_ID.VP9,
+            flags,
+            frameId,
+            hostDrawMs: 0,
+            payload,
+            payloadLen: 1
+        };
+    }
+
+    /**
+     * Take every frame that is due.
+     * @param reassembler - Reassembler.
+     * @returns Their ids, in order.
+     */
+    function takeAll(reassembler: DhwcFrameReassembler): readonly number[] {
+        const ids: number[] = [];
+
+        for (
+            let frame = reassembler.takeNext();
+            frame !== null;
+            frame = reassembler.takeNext()
+        ) {
+            ids.push(frame.frameId);
         }
 
-        expect(reassembler.push(first, 100)).toBeNull();
-        expect([...(reassembler.push(delta, 110)?.payload ?? [])]).toEqual([
-            9, 0
+        return ids;
+    }
+
+    test.each([
+        ['far from the wrap', 5],
+        ['across the wrap', 0xffffffff]
+    ])(
+        'holds deltas back until the older frame is there, %s',
+        (_name, first) => {
+            const reassembler = createFrameReassembler(8, 80);
+            const id = (offset: number): number => (first + offset) >>> 0;
+
+            expect(reassembler.push(chunk(id(0), [0, 2]), 100)).toBeNull();
+            expect(reassembler.push(chunk(id(2)), 110)).toBeNull();
+            expect(reassembler.push(chunk(id(1), [0, 2]), 110)).toBeNull();
+            expect(reassembler.push(chunk(id(1), [1, 2]), 110)).toBeNull();
+            expect(reassembler.push(chunk(id(1), [1, 2]), 110)).toBeNull();
+            expect(reassembler.takeNext()).toBeNull();
+            expect(reassembler.push(chunk(id(0), [1, 2]), 120)?.frameId).toBe(
+                id(0)
+            );
+            expect(takeAll(reassembler)).toEqual([id(1), id(2)]);
+            expect(reassembler.droppedIncomplete()).toBe(0);
+        }
+    );
+
+    test('hands them on once that frame is given up, however long they waited', () => {
+        const reassembler = createFrameReassembler(8, 80);
+
+        reassembler.push(chunk(5, [0, 2]), 100);
+        reassembler.push(chunk(6), 100);
+        expect(reassembler.pruneExpired(190)).toBe(1);
+        expect(reassembler.drainDrops()).toEqual([
+            { frameId: 5, reason: 'reassembly-timeout' }
         ]);
-        expect([...(reassembler.push(second, 120)?.payload ?? [])]).toEqual([
-            5, 0, 5, 1
+        expect(takeAll(reassembler)).toEqual([6]);
+    });
+
+    test.each([
+        ['', 5],
+        [', across the wrap', 0xfffffffe]
+    ])(
+        'a description waits for nothing, and a keyframe outdates what waits%s',
+        (_name, first) => {
+            const reassembler = createFrameReassembler(8, 80);
+            const id = (offset: number): number => (first + offset) >>> 0;
+
+            reassembler.push(chunk(id(0), [0, 2]), 100);
+            reassembler.push(chunk(id(1)), 100);
+            expect(
+                reassembler.push(chunk(id(2), [0, 1], DHWC_FLAG.DESC), 100)
+                    ?.frameId
+            ).toBe(id(2));
+            expect(
+                reassembler.push(chunk(id(2), [0, 1], DHWC_FLAG.KEY), 190)
+                    ?.frameId
+            ).toBe(id(2));
+            expect(takeAll(reassembler)).toEqual([]);
+            expect(reassembler.drainDrops()).toEqual([]);
+            expect(reassembler.droppedIncomplete()).toBe(2);
+        }
+    );
+
+    test('evicts the oldest id, not the first that arrived, also across the wrap', () => {
+        const reassembler = createFrameReassembler(2, 80);
+
+        reassembler.push(chunk(0, [0, 2]), 1);
+        reassembler.push(chunk(0xffffffff, [0, 2]), 1);
+        reassembler.push(chunk(1, [0, 2]), 1);
+        expect(reassembler.drainDrops()).toEqual([
+            { frameId: 0xffffffff, reason: 'incomplete-frame' }
         ]);
-        expect(reassembler.droppedIncomplete()).toBe(0);
+    });
+
+    test('a late chunk of a frame that was passed holds nothing back and is not reported', () => {
+        const reassembler = createFrameReassembler(8, 80);
+
+        reassembler.push(chunk(9, [0, 1], DHWC_FLAG.KEY), 100);
+        reassembler.push(chunk(8, [0, 2]), 100);
+        expect(reassembler.push(chunk(10), 100)?.frameId).toBe(10);
+        expect(reassembler.push(chunk(7), 100)?.frameId).toBe(7);
+        expect(reassembler.push(chunk(11), 100)?.frameId).toBe(11);
+        expect(reassembler.pruneExpired(190)).toBe(1);
+        expect(reassembler.drainDrops()).toEqual([]);
+
+        // The same for one that had waited.
+        reassembler.push(chunk(12, [0, 2]), 200);
+        reassembler.push(chunk(13), 200);
+        expect(reassembler.push(chunk(12, [1, 2]), 200)?.frameId).toBe(12);
+        expect(takeAll(reassembler)).toEqual([13]);
+        reassembler.push(chunk(13, [0, 2]), 200);
+        expect(reassembler.push(chunk(14), 200)?.frameId).toBe(14);
     });
 });
 

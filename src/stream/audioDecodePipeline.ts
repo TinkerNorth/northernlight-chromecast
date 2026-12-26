@@ -6,6 +6,7 @@ import {
 } from '../domain/monotonicTimestamp';
 import { describeError, expectDefined } from '../domain/report';
 import { createSampleWindow, type SampleWindow } from '../domain/rollingStats';
+import { serialDistance } from '../domain/serialNumber';
 import {
     buildAudioDecoderConfig,
     defaultFrameStepUs,
@@ -23,8 +24,10 @@ import type {
     StreamScope
 } from './types';
 
+const AUDIO_DECODER_HEALTHY_AFTER_MS = 10_000;
 const AUDIO_METRIC_WINDOW_SIZE = 256;
 const MAX_AUDIO_ARRIVAL_AGE_MS = 120;
+const MAX_AUDIO_DECODER_RECOVERIES = 5;
 const MAX_IN_FLIGHT_AUDIO_DECODE = 120;
 const MAX_PENDING_AUDIO_DURING_CONFIG = 2;
 
@@ -41,6 +44,7 @@ interface PendingAudioPacket {
 
 export interface AudioPipelineState {
     audioError: string | null;
+    configGeneration: number;
     configuredChannels: number | null;
     configuredCodec: number;
     configuredCodecName: string | null;
@@ -48,11 +52,13 @@ export interface AudioPipelineState {
     configuredSampleRate: number;
     configuring: boolean;
     decoderFailed: boolean;
+    decoderHealthySinceMs: number | null;
+    decoderRecoveries: number;
     destroyed: boolean;
     explicitDescription: ExplicitAudioDescription | null;
     framesDecoded: number;
     framesDropped: number;
-    lastSubmittedFrameId: number;
+    lastSubmittedFrameId: number | null;
     needsKeyFrame: boolean;
     observedFrameStepUs: number;
 }
@@ -69,28 +75,102 @@ export interface AudioPipelineCore {
     readonly timestampAnchor: MonotonicTimestampAnchor;
 }
 
+interface AudioDecoderEvents {
+    readonly onError: (
+        instance: StreamAudioDecoderLike,
+        error: unknown
+    ) => void;
+    readonly onOutput: (
+        instance: StreamAudioDecoderLike,
+        audioData: StreamAudioDataLike
+    ) => void;
+}
+
 export interface AudioPipelineRuntime extends AudioPipelineCore {
     readonly chunkCtor: StreamEncodedAudioChunkCtor;
-    readonly decoder: StreamAudioDecoderLike;
+    decoder: StreamAudioDecoderLike;
     readonly decoderCtor: StreamAudioDecoderStatic;
+    readonly decoderEvents: AudioDecoderEvents;
 }
 
 /**
- * Create the decoder-independent part of an audio pipeline: rolling windows,
- * in-flight and pending queues, the timestamp anchor and the mutable state.
+ * Construct an AudioDecoder whose callbacks report back with their own
+ * instance so stale decoders can be distinguished from the active one.
+ * @param decoderCtor - WebCodecs AudioDecoder constructor.
+ * @param events - Decoder error and output sinks.
+ * @returns Fresh unconfigured AudioDecoder.
+ */
+function spawnAudioDecoder(
+    decoderCtor: StreamAudioDecoderStatic,
+    events: AudioDecoderEvents
+): StreamAudioDecoderLike {
+    const instance = new decoderCtor({
+        error: (error: unknown): void => {
+            events.onError(instance, error);
+        },
+        output: (audioData: StreamAudioDataLike): void => {
+            events.onOutput(instance, audioData);
+        }
+    });
+
+    return instance;
+}
+
+/**
+ * Close an AudioDecoder unless it is already closed, ignoring close races.
+ * @param decoder - Decoder to close.
+ */
+function closeAudioDecoderSafely(decoder: StreamAudioDecoderLike): void {
+    try {
+        if (decoder.state !== 'closed') {
+            decoder.close();
+        }
+    } catch {
+        // Ignore close races during recovery or shutdown.
+    }
+}
+
+/**
+ * Create the complete audio pipeline runtime and construct its initial
+ * AudioDecoder, destroying the sink when construction throws.
  * @param scope - Injected browser scope.
  * @param sink - Audio output sink receiving decoded AudioData.
  * @param clockSync - Shared DHPP clock sync tracker.
- * @returns AudioPipelineCore with a fresh mutable state record.
+ * @param decoderCtor - WebCodecs AudioDecoder constructor.
+ * @param chunkCtor - WebCodecs EncodedAudioChunk constructor.
+ * @returns Initialized AudioPipelineRuntime.
  */
-export function createAudioPipelineCore(
+export function createAudioPipelineRuntime(
     scope: StreamScope,
     sink: StreamAudioSink,
-    clockSync: ClockSyncTracker
-): AudioPipelineCore {
-    return {
+    clockSync: ClockSyncTracker,
+    decoderCtor: StreamAudioDecoderStatic,
+    chunkCtor: StreamEncodedAudioChunkCtor
+): AudioPipelineRuntime {
+    const events: AudioDecoderEvents = {
+        onError: (instance, error): void => {
+            handleAudioDecoderError(rt, instance, error);
+        },
+        onOutput: (instance, audioData): void => {
+            handleDecodedAudio(rt, instance, audioData);
+        }
+    };
+    let decoder: StreamAudioDecoderLike;
+
+    try {
+        decoder = spawnAudioDecoder(decoderCtor, events);
+    } catch (error) {
+        sink.destroy();
+        throw error;
+    }
+
+    const rt: AudioPipelineRuntime = {
         arrivalE2eWindow: createSampleWindow(AUDIO_METRIC_WINDOW_SIZE),
+        chunkCtor,
         clockSync,
+        decoder,
+        decoderCtor,
+        decoderEvents: events,
         decodeWindow: createSampleWindow(AUDIO_METRIC_WINDOW_SIZE),
         inFlightDecode: new Map<number, InFlightAudioMeta>(),
         pendingDuringConfig: [],
@@ -98,6 +178,7 @@ export function createAudioPipelineCore(
         sink,
         state: {
             audioError: null,
+            configGeneration: 0,
             configuredChannels: null,
             configuredCodec: 0,
             configuredCodecName: null,
@@ -105,16 +186,20 @@ export function createAudioPipelineCore(
             configuredSampleRate: 0,
             configuring: false,
             decoderFailed: false,
+            decoderHealthySinceMs: null,
+            decoderRecoveries: 0,
             destroyed: false,
             explicitDescription: null,
             framesDecoded: 0,
             framesDropped: 0,
-            lastSubmittedFrameId: -1,
+            lastSubmittedFrameId: null,
             needsKeyFrame: true,
             observedFrameStepUs: OPUS_DEFAULT_FRAME_STEP_US
         },
         timestampAnchor: createMonotonicTimestampAnchor()
     };
+
+    return rt;
 }
 
 /**
@@ -150,16 +235,69 @@ function takeInFlightMeta(
 }
 
 /**
- * Record a fatal AudioDecoder error so later packets are ignored.
- * @param core - Audio pipeline core.
+ * Forget earlier audio decoder errors once the decoder has worked without
+ * errors for AUDIO_DECODER_HEALTHY_AFTER_MS.
+ * @param state - Audio pipeline state.
+ * @param nowMs - Client time an audio frame was decoded.
+ */
+function forgiveAudioDecoder(state: AudioPipelineState, nowMs: number): void {
+    if (state.decoderRecoveries === 0) {
+        return;
+    }
+
+    state.decoderHealthySinceMs ??= nowMs;
+
+    if (nowMs - state.decoderHealthySinceMs >= AUDIO_DECODER_HEALTHY_AFTER_MS) {
+        state.decoderRecoveries = 0;
+    }
+}
+
+/**
+ * Self-heal after an AudioDecoder error on the active decoder: clear queues,
+ * invalidate any in-flight configuration, replace the decoder and leave the
+ * next packet to reconfigure it, giving up after MAX_AUDIO_DECODER_RECOVERIES
+ * without AUDIO_DECODER_HEALTHY_AFTER_MS of decoding between them.
+ * @param rt - Audio pipeline runtime.
+ * @param instance - Decoder that reported the error.
  * @param error - Error reported by the decoder.
  */
-export function recordAudioDecoderError(
-    core: AudioPipelineCore,
+function handleAudioDecoderError(
+    rt: AudioPipelineRuntime,
+    instance: StreamAudioDecoderLike,
     error: unknown
 ): void {
-    core.state.decoderFailed = true;
-    core.state.audioError = describeError(error);
+    const { state } = rt;
+
+    if (state.destroyed || rt.decoder !== instance) {
+        return;
+    }
+
+    rt.inFlightDecode.clear();
+    state.framesDropped += rt.pendingDuringConfig.length;
+    rt.pendingDuringConfig.length = 0;
+    state.configuring = false;
+    state.configGeneration += 1;
+    state.configuredCodec = 0;
+    state.configuredDescription = null;
+    state.needsKeyFrame = true;
+    rt.timestampAnchor.reset();
+    closeAudioDecoderSafely(instance);
+    state.decoderHealthySinceMs = null;
+    state.decoderRecoveries += 1;
+    state.audioError = describeError(error);
+
+    if (state.decoderRecoveries > MAX_AUDIO_DECODER_RECOVERIES) {
+        state.decoderFailed = true;
+
+        return;
+    }
+
+    try {
+        rt.decoder = spawnAudioDecoder(rt.decoderCtor, rt.decoderEvents);
+    } catch (spawnError) {
+        state.decoderFailed = true;
+        state.audioError = describeError(spawnError);
+    }
 }
 
 /**
@@ -185,35 +323,40 @@ function recordDecodeTiming(
 }
 
 /**
- * Handle one decoder output: update frame step and timing stats, hand the
- * frame to the sink and always close the AudioData.
- * @param core - Audio pipeline core.
+ * Handle one decoder output: ignore stale decoders, update frame step and
+ * timing stats, forgive past recoveries, hand the frame to the sink and always
+ * close the AudioData.
+ * @param rt - Audio pipeline runtime.
+ * @param instance - Decoder that produced the frame.
  * @param audioData - Decoded AudioData owned by this callback.
  */
-export function handleDecodedAudio(
-    core: AudioPipelineCore,
+function handleDecodedAudio(
+    rt: AudioPipelineRuntime,
+    instance: StreamAudioDecoderLike,
     audioData: StreamAudioDataLike
 ): void {
-    const { state } = core;
-    const decodeDoneMs = core.scope.performance.now();
-    const meta = takeInFlightMeta(core.inFlightDecode, audioData.timestamp);
+    const { state } = rt;
+    const decodeDoneMs = rt.scope.performance.now();
 
     try {
-        if (state.destroyed) {
+        if (state.destroyed || rt.decoder !== instance) {
             return;
         }
+
+        const meta = takeInFlightMeta(rt.inFlightDecode, audioData.timestamp);
 
         if (Number.isFinite(audioData.duration) && audioData.duration > 0) {
             state.observedFrameStepUs = audioData.duration;
         }
 
         state.framesDecoded += 1;
+        forgiveAudioDecoder(state, decodeDoneMs);
 
         if (meta !== undefined) {
-            recordDecodeTiming(core, meta, decodeDoneMs);
+            recordDecodeTiming(rt, meta, decodeDoneMs);
         }
 
-        core.sink.play(audioData);
+        rt.sink.play(audioData);
     } catch (error) {
         state.framesDropped += 1;
         state.audioError = describeError(error);
@@ -227,15 +370,17 @@ export function handleDecodedAudio(
  * duplicate/reordered frame or arrived too late to play in sync.
  * @param core - Audio pipeline core.
  * @param packet - Incoming DHWA packet.
+ * @param gap - How far its id is from the last one submitted.
  * @param arrivalMs - Client arrival timestamp in milliseconds.
  * @returns True when the packet should be dropped.
  */
 function shouldDropBeforeDecode(
     core: AudioPipelineCore,
     packet: DhwaPacket,
+    gap: number,
     arrivalMs: number
 ): boolean {
-    if (packet.frameId <= core.state.lastSubmittedFrameId) {
+    if (gap <= 0) {
         return true;
     }
 
@@ -286,8 +431,12 @@ export function submitAudioPacket(
     arrivalMs: number
 ): void {
     const { state } = rt;
+    const gap =
+        state.lastSubmittedFrameId === null
+            ? 1
+            : serialDistance(state.lastSubmittedFrameId, packet.frameId);
 
-    if (shouldDropBeforeDecode(rt, packet, arrivalMs)) {
+    if (shouldDropBeforeDecode(rt, packet, gap, arrivalMs)) {
         state.framesDropped += 1;
 
         return;
@@ -296,7 +445,7 @@ export function submitAudioPacket(
     const stepUs = Math.max(1, Math.round(state.observedFrameStepUs));
     const timestampUs = rt.timestampAnchor.next(
         packet.hostCaptureMs,
-        (packet.frameId - state.lastSubmittedFrameId) * stepUs
+        gap * stepUs
     );
 
     state.lastSubmittedFrameId = packet.frameId;
@@ -332,11 +481,13 @@ export function submitAudioPacket(
  * and sample rate, resolving explicit or synthesized descriptions.
  * @param rt - Audio pipeline runtime.
  * @param packet - Packet that triggers configuration.
+ * @param generation - Configuration generation that started this probe.
  * @returns True when the decoder was configured and the pipeline is live.
  */
 async function ensureAudioConfigured(
     rt: AudioPipelineRuntime,
-    packet: DhwaPacket
+    packet: DhwaPacket,
+    generation: number
 ): Promise<boolean> {
     const { state } = rt;
     const spec = lookupDhwaCodec(packet.codec);
@@ -360,7 +511,7 @@ async function ensureAudioConfigured(
     try {
         const support = await rt.decoderCtor.isConfigSupported(config);
 
-        if (state.destroyed) {
+        if (generation !== state.configGeneration) {
             return false;
         }
 
@@ -389,7 +540,7 @@ async function ensureAudioConfigured(
 
         return true;
     } catch (error) {
-        if (!state.destroyed) {
+        if (generation === state.configGeneration) {
             state.audioError = describeError(error);
         }
 
@@ -402,26 +553,34 @@ async function ensureAudioConfigured(
  * queued while configuration was in progress.
  * @param rt - Audio pipeline runtime.
  * @param triggerPacket - Packet that started configuration.
+ * @param generation - Configuration generation that started this attempt.
  */
 async function configureAndDrain(
     rt: AudioPipelineRuntime,
-    triggerPacket: DhwaPacket
+    triggerPacket: DhwaPacket,
+    generation: number
 ): Promise<void> {
     const { state } = rt;
 
     try {
-        const ok = await ensureAudioConfigured(rt, triggerPacket);
+        const ok = await ensureAudioConfigured(rt, triggerPacket, generation);
 
-        if (ok && !state.destroyed) {
+        if (generation !== state.configGeneration) {
+            return;
+        }
+
+        if (ok) {
             for (const item of rt.pendingDuringConfig) {
                 submitAudioPacket(rt, item.packet, item.arrivalMs);
             }
-        } else if (!state.destroyed) {
+        } else {
             state.framesDropped += rt.pendingDuringConfig.length;
         }
     } finally {
-        rt.pendingDuringConfig.length = 0;
-        state.configuring = false;
+        if (generation === state.configGeneration) {
+            rt.pendingDuringConfig.length = 0;
+            state.configuring = false;
+        }
     }
 }
 
@@ -489,7 +648,7 @@ function queueForConfiguration(
         state.configuring = true;
         pendingDuringConfig.length = 0;
         pendingDuringConfig.push({ arrivalMs, packet });
-        void configureAndDrain(rt, packet);
+        void configureAndDrain(rt, packet, state.configGeneration);
 
         return;
     }
@@ -551,16 +710,9 @@ export function destroyAudioPipeline(rt: AudioPipelineRuntime): void {
     }
 
     state.destroyed = true;
+    state.configGeneration += 1;
     rt.pendingDuringConfig.length = 0;
     rt.inFlightDecode.clear();
-
-    try {
-        if (rt.decoder.state !== 'closed') {
-            rt.decoder.close();
-        }
-    } catch {
-        // Ignore close races during shutdown.
-    }
-
+    closeAudioDecoderSafely(rt.decoder);
     rt.sink.destroy();
 }

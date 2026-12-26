@@ -25,6 +25,7 @@ describe('createReceiver streaming', () => {
                                 audioPacketsReceived: null,
                                 audioPlayoutDelayMs: null,
                                 audioRender: null,
+                                channelsRefused: 0,
                                 codec: 'video/H264',
                                 decodeMs: 1.5,
                                 e2eMinMs: 10.1,
@@ -110,7 +111,9 @@ describe('createReceiver streaming', () => {
             senderId: 's1'
         });
         expect(cast.sent[3]?.message).toEqual({
+            display: { height: 1080, width: 1920 },
             phase: 'streaming',
+            protocol: 1,
             requestId: 'p1',
             stream: { mode: 'webrtc-media', sessionId: 's-1', stage: 'live' },
             streamFailure: null,
@@ -148,7 +151,7 @@ describe('createReceiver streaming', () => {
         });
         cast.deliver({
             data: { requestId: 'stats-1', type: 'STREAM_STATS' },
-            senderId: 's2'
+            senderId: 's1'
         });
         await flush();
 
@@ -174,9 +177,11 @@ describe('createReceiver streaming', () => {
             senderId: 's1'
         });
         expect(stream.stopCalls()).toBe(1);
-        expect(screen.hiddenStates.slice(-1)).toEqual([false]);
+        expect(cast.stopCalls()).toBe(1);
         expect(cast.sent[7]?.message).toEqual({
+            display: { height: 1080, width: 1920 },
             phase: 'ready',
+            protocol: 1,
             requestId: 'stop-1',
             stream: null,
             streamFailure: null,
@@ -200,7 +205,7 @@ describe('createReceiver streaming', () => {
         await flush();
 
         cast.emitReady(2);
-        expect(screen.statuses.slice(-1)).toEqual(['Starting stream']);
+        expect(screen.statuses.slice(-1)).toEqual(['Starting…']);
 
         cast.deliver({
             data: {
@@ -301,19 +306,20 @@ describe('createReceiver streaming', () => {
             data: { requestId: 'mp-stop', type: 'STREAM_STOP' },
             senderId: 's1'
         });
-        expect(midProbeStop.screen.statuses.slice(-1)).toEqual([
-            'Probing this device'
-        ]);
+        expect(midProbeStop.cast.stopCalls()).toBe(1);
+
+        const sentAtStop = midProbeStop.cast.sent.length;
+
         deferredProbe.resolve(REPORT);
         await flush();
-        expect(midProbeStop.screen.statuses.slice(-1)).toEqual(['Ready']);
+        expect(midProbeStop.cast.sent).toHaveLength(sentAtStop);
 
         cast.deliver({
             data: { requestId: 'pr1', type: 'PROBE' },
             senderId: 's1'
         });
         await flush();
-        expect(screen.statuses.slice(-1)).toEqual(['Starting stream']);
+        expect(screen.statuses.slice(-1)).toEqual(['Starting…']);
 
         cast.emitSenderDisconnected({
             reason: 'other',
@@ -328,7 +334,7 @@ describe('createReceiver streaming', () => {
             senderId: 's1'
         });
         expect(stream.stopCalls()).toBe(1);
-        expect(screen.statuses.slice(-1)).toEqual(['Ready']);
+        expect(screen.statuses.slice(-1)).toEqual(['Connection lost']);
 
         cast.deliver({
             data: {
@@ -373,7 +379,9 @@ describe('createReceiver streaming', () => {
             senderId: 's1'
         });
         expect(cast.sent[0]?.message).toEqual({
+            display: { height: 1080, width: 1920 },
             phase: 'starting',
+            protocol: 1,
             requestId: 'stop-idle',
             stream: null,
             streamFailure: null,
@@ -440,7 +448,7 @@ describe('createReceiver streaming', () => {
             data: {
                 requestId: 'ans-fail',
                 sdp: 'v=0',
-                sessionId: 's-2',
+                sessionId: 's-1',
                 type: 'STREAM_ANSWER'
             },
             senderId: 's1'
@@ -449,7 +457,7 @@ describe('createReceiver streaming', () => {
             data: {
                 candidate: null,
                 requestId: 'ice-fail',
-                sessionId: 's-2',
+                sessionId: 's-1',
                 type: 'STREAM_ICE'
             },
             senderId: 's1'
@@ -501,7 +509,7 @@ describe('createReceiver streaming', () => {
             }
         ]);
         expect(failingStart.screen.statuses.slice(-1)).toEqual([
-            'Stream could not start: no decoder'
+            "Couldn't show the screen"
         ]);
         expect(screen.statuses.length).toBeGreaterThan(0);
     });

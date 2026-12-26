@@ -43,6 +43,7 @@ function buildWebRtcMediaMetrics(
         audioPacketsReceived: extracted.audioPacketsReceived,
         audioPlayoutDelayMs: extracted.audioPlayoutDelayMs,
         audioRender: audioMetrics.audioRender,
+        channelsRefused: core.state.channelsRefused,
         codec: extracted.codec,
         decodeMs: extracted.decodeMs,
         e2eMinMs: e2eSummary.min,

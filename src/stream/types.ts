@@ -25,6 +25,7 @@ export interface StreamStartRequest {
     readonly audio: boolean;
     readonly audioRender: WebCodecsAudioRenderMode;
     readonly dcAudio: boolean;
+    readonly frameKeepalive: boolean;
     readonly hintMs: number | null;
     readonly mode: StreamMode;
     readonly onHealth: (health: StreamHealth) => void;
@@ -87,12 +88,14 @@ export interface StreamVideoHandle {
     readonly cancelVideoFrameCallback: (handle: number) => void;
     readonly getPlaybackQuality: () => VideoPlaybackQualityLike | null;
     readonly hasRvfc: () => boolean;
+    readonly onFirstPicture: (listener: () => void) => void;
     readonly pause: () => void;
     readonly play: () => Promise<void>;
     readonly requestVideoFrameCallback: (
         callback: (now: number, metadata: VideoFrameMetadataLike) => void
     ) => number;
     readonly setSrcObject: (stream: unknown) => void;
+    readonly unmount: () => void;
 }
 
 export interface StreamAudioHandle {
@@ -107,10 +110,14 @@ export interface StreamCanvasHandle {
     readonly getHeight: () => number;
     readonly getWidth: () => number;
     readonly resize: (width: number, height: number) => void;
+    readonly unmount: () => void;
 }
 
+/**
+ * Where sessions put their elements. There is no way to clear it: a mount can
+ * only be undone through the handle it returned.
+ */
 export interface StreamStagePort {
-    readonly clear: () => void;
     readonly mountAudio: () => StreamAudioHandle;
     readonly mountCanvas: () => StreamCanvasHandle;
     readonly mountVideo: (muted: boolean) => StreamVideoHandle;
@@ -172,6 +179,7 @@ export interface StreamWebGl2ContextLike {
     readonly getShaderInfoLog: (shader: unknown) => string | null;
     readonly getShaderParameter: (shader: unknown, pname: number) => unknown;
     readonly getUniformLocation: (program: unknown, name: string) => unknown;
+    readonly isContextLost: () => boolean;
     readonly linkProgram: (program: unknown) => void;
     readonly shaderSource: (shader: unknown, source: string) => void;
     readonly texImage2D: (
@@ -223,6 +231,7 @@ export interface StreamGpuDeviceLike {
     readonly createShaderModule: (descriptor: object) => unknown;
     readonly destroy: () => void;
     readonly importExternalTexture: (descriptor: object) => unknown;
+    readonly lost: Promise<unknown>;
     readonly queue: {
         readonly submit: (commandBuffers: readonly unknown[]) => void;
     };
@@ -286,8 +295,11 @@ export interface StreamDataChannelLike {
     binaryType: string;
     readonly close: () => void;
     readonly label: string;
+    readonly maxPacketLifeTime?: number | null;
+    readonly maxRetransmits?: number | null;
     onmessage: ((event: { readonly data: unknown }) => void) | null;
     onopen: (() => void) | null;
+    readonly ordered?: boolean;
     readonly readyState: string;
     readonly send: (data: ArrayBufferView | string) => void;
 }
@@ -320,6 +332,7 @@ export interface StreamPeerConnectionLike {
     readonly createDataChannel: (
         label: string,
         init?: {
+            readonly maxPacketLifeTime?: number;
             readonly maxRetransmits?: number;
             readonly ordered?: boolean;
         }
@@ -507,6 +520,8 @@ export interface StreamAudioSink {
 
 export interface StreamFrameRenderer {
     readonly destroy: () => void;
+    /** Frames that reached the screen so far. */
+    readonly drawnCount: () => number;
     readonly droppedCount?: () => number;
     readonly getPlaybackQuality?: () => VideoPlaybackQualityLike | null;
     readonly kind: WebCodecsRenderMode;

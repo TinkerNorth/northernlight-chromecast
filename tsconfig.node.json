@@ -2,12 +2,15 @@
     "extends": "./tsconfig.base.json",
     "compilerOptions": {
         "lib": ["ES2021", "DOM", "DOM.Iterable"],
-        "types": ["node"]
+        "types": ["node"],
+        "allowImportingTsExtensions": true
     },
     "include": [
         "e2e",
+        "tools",
         "vite.config.ts",
         "vitest.config.ts",
+        "vitest.tools.config.ts",
         "playwright.config.ts"
     ]
 }

@@ -1,5 +1,4 @@
 import { DISH_NAMESPACE } from '../domain/protocol';
-import { INITIAL_RECEIVER_STATE, type ProbeRow } from '../domain/receiverState';
 import {
     buildStatusMessage,
     deriveScreenView,
@@ -8,57 +7,29 @@ import {
     type ScreenView
 } from '../domain/receiverView';
 import { deepFreeze } from '../domain/report';
+import type { ScreenRenderer } from '../ui/screen';
 import { attempt, type ReceiverRuntime } from './receiverRuntime';
 
 /**
- * Bring the probe rows on screen in line with the state: a fresh list clears
- * them, a longer one appends only its new rows.
- * @param rt - Receiver runtime.
- * @param previous - Rows already on screen.
- * @param rows - Rows the state holds.
+ * Write a screen view, touching only what changed since the last write. The
+ * screen is shown before its line is written: a live region is only read aloud
+ * when its text changes while it is on the page.
+ * @param renderer - Screen renderer.
+ * @param previous - View on screen, or null before the first write.
+ * @param view - View to show.
  */
-function applyRows(
-    rt: ReceiverRuntime,
-    previous: readonly ProbeRow[],
-    rows: readonly ProbeRow[]
+export function showScreen(
+    renderer: ScreenRenderer,
+    previous: ScreenView | null,
+    view: ScreenView
 ): void {
-    if (rows === previous) {
-        return;
+    if (previous?.hidden !== view.hidden) {
+        renderer.setHidden(view.hidden);
     }
-
-    if (rows.length === 0) {
-        rt.renderer.clearRows();
-
-        return;
-    }
-
-    for (const row of rows.slice(previous.length)) {
-        rt.renderer.addRow(row.label, row.text);
-    }
-}
-
-/**
- * Write the screen view, touching only what changed since the last write.
- * @param rt - Receiver runtime.
- * @param view - Screen view derived from the state.
- */
-function applyScreen(rt: ReceiverRuntime, view: ScreenView): void {
-    const previous = rt.screenView;
 
     if (previous?.status !== view.status) {
-        rt.renderer.setStatus(view.status);
+        renderer.setStatus(view.status);
     }
-
-    if (previous?.hidden !== view.hidden) {
-        rt.renderer.setHidden(view.hidden);
-    }
-
-    applyRows(
-        rt,
-        previous?.rows ?? INITIAL_RECEIVER_STATE.probeRows,
-        view.rows
-    );
-    rt.screenView = view;
 }
 
 /**
@@ -75,7 +46,7 @@ function publishStatus(rt: ReceiverRuntime, view: ScreenView): void {
         attempt(() => {
             rt.castRuntime.broadcastCustomMessage(
                 DISH_NAMESPACE,
-                deepFreeze(buildStatusMessage(status, rt.version, null))
+                deepFreeze(buildStatusMessage(status, rt, null))
             );
         });
     }
@@ -102,9 +73,10 @@ export function publish(rt: ReceiverRuntime): void {
         return;
     }
 
-    const view = deriveScreenView(rt.state);
+    const view = deriveScreenView(rt.state, rt.words);
 
-    applyScreen(rt, view);
+    showScreen(rt.renderer, rt.screenView, view);
+    rt.screenView = view;
 
     if (lifecycle === 'ready') {
         publishStatus(rt, view);

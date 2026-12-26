@@ -123,7 +123,12 @@ export function createPeerIceControl(
                     return;
                 }
 
-                await pc.addIceCandidate(toRtcCandidate(item));
+                try {
+                    await pc.addIceCandidate(toRtcCandidate(item));
+                } catch {
+                    // One bad candidate says nothing about the next: any of
+                    // them can be the one that connects.
+                }
             }
         },
         createAndSetOffer: async (): Promise<string> => {
@@ -186,24 +191,62 @@ export function createRafTracker(scope: StreamScope): RafTracker {
 }
 
 /**
- * Detach handlers from and close every session DataChannel, then forget them.
- * close() can throw while a channel is already closing; its handlers are
- * detached first, so teardown continues with the next channel.
+ * Detach the handlers of a DataChannel and close it. close() can throw while a
+ * channel is already closing; nothing is left to do then.
+ * @param channel - DataChannel to close.
+ */
+function closeDataChannel(channel: StreamDataChannelLike): void {
+    channel.onopen = null;
+    channel.onmessage = null;
+
+    try {
+        channel.close();
+    } catch {
+        // It is closing already.
+    }
+}
+
+/**
+ * Close every session DataChannel, then forget them.
  * @param channels - Session DataChannels.
  */
 export function closeDataChannels(channels: Set<StreamDataChannelLike>): void {
-    for (const channel of channels) {
-        channel.onopen = null;
-        channel.onmessage = null;
-
-        try {
-            channel.close();
-        } catch {
-            continue;
-        }
-    }
-
+    channels.forEach(closeDataChannel);
     channels.clear();
+}
+
+/**
+ * Take the first DataChannel of each kind the remote peer announces and close
+ * the rest: each one a session listens to costs it handlers, and some of them
+ * timers. A label nobody asked for is left alone.
+ * @param pc - Session peer connection.
+ * @param state - Session state, which counts the channels closed.
+ * @param state.channelsRefused - Channels closed so far.
+ * @param state.stopped - Whether the session has been torn down.
+ * @param attachers - What to do with the one channel of each label.
+ */
+export function takeRemoteChannels(
+    pc: StreamPeerConnectionLike,
+    state: { channelsRefused: number; readonly stopped: boolean },
+    attachers: ReadonlyMap<string, (channel: StreamDataChannelLike) => void>
+): void {
+    const taken = new Set<string>();
+
+    pc.ondatachannel = ({ channel }): void => {
+        const attach = attachers.get(channel.label);
+
+        if (state.stopped || attach === undefined) {
+            return;
+        }
+
+        if (taken.has(channel.label)) {
+            state.channelsRefused += 1;
+            closeDataChannel(channel);
+        } else {
+            taken.add(channel.label);
+            attach(channel);
+        }
+    };
 }
 
 /**

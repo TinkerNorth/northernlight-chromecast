@@ -50,13 +50,18 @@ function clockPong(channel: FakeDataChannel | undefined): void {
 /**
  * Build a webrtc-media start request that records health reports.
  * @param reports - Collects reported health changes.
+ * @param frameKeepalive - Whether the sender promises frames.
  * @returns Stream start request.
  */
-function mediaRequest(reports: StreamHealth[]): StreamStartRequest {
+function mediaRequest(
+    reports: StreamHealth[],
+    frameKeepalive = false
+): StreamStartRequest {
     return {
         audio: false,
         audioRender: 'auto',
         dcAudio: false,
+        frameKeepalive,
         hintMs: null,
         mode: 'webrtc-media',
         onHealth: (health): void => {
@@ -260,4 +265,215 @@ describe('webrtc-media session health', () => {
         started.session.stop();
         expect(pc?.onconnectionstatechange).toBeNull();
     });
+});
+
+describe('a link that broke before the first picture', () => {
+    test('webrtc-media: is reported again after the picture, in that order', async () => {
+        const env = createFakeStreamEnv();
+        const stage = createFakeStage();
+        const events: string[] = [];
+
+        await startWebRtcMediaSession(env.scope, stage.port, {
+            ...mediaRequest([]),
+            onHealth: (health): void => {
+                events.push(health);
+            },
+            onRendering: (): void => {
+                events.push('picture');
+            }
+        });
+        env.pcs[0]?.setConnectionState('disconnected');
+        env.pcs[0]?.onconnectionstatechange?.();
+        stage.emitFirstPicture();
+        expect(events).toEqual(['stalled', 'picture', 'stalled']);
+    });
+
+    test('webcodecs-dc: is reported again after the picture, in that order', async () => {
+        const env = createFakeStreamEnv();
+        const events: string[] = [];
+
+        await startWebCodecsDcSession(
+            env.scope,
+            createFakeStage().port,
+            dcRequest({
+                onHealth: (health): void => {
+                    events.push(health);
+                },
+                onRendering: (): void => {
+                    events.push('picture');
+                }
+            })
+        );
+        env.pcs[0]?.setConnectionState('disconnected');
+        env.pcs[0]?.onconnectionstatechange?.();
+        env.decoders[0]?.emitOutput(createFakeVideoFrame(1));
+        expect(events).toEqual(['stalled', 'picture', 'stalled']);
+    });
+});
+
+describe('session health of a sender that promised frames', () => {
+    test('webrtc-media: one frame a second without a meta channel is alive, five seconds without one are a stall, and the next frame ends it', async () => {
+        const env = createFakeStreamEnv();
+        const stage = createFakeStage();
+        const reports: StreamHealth[] = [];
+        let totalVideoFrames = 0;
+        const frame = (): void => {
+            totalVideoFrames += 1;
+            stage.setPlaybackQuality({
+                droppedVideoFrames: 0,
+                totalVideoFrames
+            });
+        };
+
+        await startWebRtcMediaSession(
+            env.scope,
+            stage.port,
+            mediaRequest(reports, true)
+        );
+        passSeconds(env, 11);
+        expect(reports).toEqual([]);
+
+        frame();
+        stage.emitFirstPicture();
+        passSeconds(env, 30, frame);
+        expect(reports).toEqual([]);
+
+        passSeconds(env, 4);
+        expect(reports).toEqual([]);
+
+        passSeconds(env, 2);
+        expect(reports).toEqual(['stalled']);
+
+        passSeconds(env, 1, frame);
+        expect(reports).toEqual(['stalled', 'live']);
+    });
+
+    test('webrtc-media: answered pings do not excuse missing frames', async () => {
+        const env = createFakeStreamEnv();
+        const stage = createFakeStage();
+        const reports: StreamHealth[] = [];
+
+        await startWebRtcMediaSession(
+            env.scope,
+            stage.port,
+            mediaRequest(reports, true)
+        );
+
+        const meta = env.pcs[0]?.channels.find((ch) => ch.label === 'meta');
+
+        stage.setPlaybackQuality({
+            droppedVideoFrames: 0,
+            totalVideoFrames: 1
+        });
+        stage.emitFirstPicture();
+        meta?.emitOpen();
+        passSeconds(env, 7, () => {
+            meta?.emitMessage(
+                JSON.stringify({ senderNowMs: 5_000, t: 'pong', t0: 998 })
+            );
+        });
+        expect(reports).toEqual(['stalled']);
+    });
+
+    test('webrtc-media: a count that stays at zero counts nothing, and counts once it moves', async () => {
+        const env = createFakeStreamEnv();
+        const stage = createFakeStage();
+        const reports: StreamHealth[] = [];
+
+        stage.setPlaybackQuality({
+            droppedVideoFrames: 0,
+            totalVideoFrames: 0
+        });
+        await startWebRtcMediaSession(
+            env.scope,
+            stage.port,
+            mediaRequest(reports, true)
+        );
+        stage.emitFirstPicture();
+        passSeconds(env, 60);
+        expect(reports).toEqual([]);
+
+        stage.setPlaybackQuality({
+            droppedVideoFrames: 0,
+            totalVideoFrames: 9
+        });
+        passSeconds(env, 7);
+        expect(reports).toEqual(['stalled']);
+    });
+
+    test('webrtc-media: a browser that counts no frames never calls the link lost, and a stopped session checks no more', async () => {
+        const env = createFakeStreamEnv();
+        const stage = createFakeStage();
+        const reports: StreamHealth[] = [];
+        const started = await startWebRtcMediaSession(
+            env.scope,
+            stage.port,
+            mediaRequest(reports, true)
+        );
+
+        stage.emitFirstPicture();
+        passSeconds(env, 60);
+        expect(reports).toEqual([]);
+
+        stage.setPlaybackQuality({
+            droppedVideoFrames: 0,
+            totalVideoFrames: 1
+        });
+        started.session.stop();
+        passSeconds(env, 60);
+        expect(reports).toEqual([]);
+    });
+
+    test.each([
+        ['with answered pings', true],
+        ['without a clock channel', false]
+    ])(
+        'webcodecs-dc: only a decoded frame counts as life, %s',
+        async (_name, answered) => {
+            const env = createFakeStreamEnv();
+            const reports: StreamHealth[] = [];
+
+            await startWebCodecsDcSession(
+                env.scope,
+                createFakeStage().port,
+                dcRequest({
+                    frameKeepalive: true,
+                    onHealth: (health): void => {
+                        reports.push(health);
+                    }
+                })
+            );
+
+            const clock = env.pcs[0]?.channels.find(
+                (ch) => ch.label === 'clock'
+            );
+            const pong = (): void => {
+                if (answered) {
+                    clockPong(clock);
+                }
+            };
+            const frame = (): void => {
+                pong();
+                env.decoders[0]?.emitOutput(
+                    createFakeVideoFrame(0, 1920, 1080)
+                );
+            };
+
+            if (answered) {
+                clock?.emitOpen();
+            }
+
+            passSeconds(env, 11, pong);
+            expect(reports).toEqual([]);
+
+            passSeconds(env, 20, frame);
+            expect(reports).toEqual([]);
+
+            passSeconds(env, 7, pong);
+            expect(reports).toEqual(['stalled']);
+
+            passSeconds(env, 1, frame);
+            expect(reports).toEqual(['stalled', 'live']);
+        }
+    );
 });

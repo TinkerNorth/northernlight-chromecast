@@ -29,6 +29,7 @@ describe('startWebCodecsDcSession', () => {
             audio: false,
             audioRender: 'auto',
             dcAudio: false,
+            frameKeepalive: false,
             hintMs: null,
             mode: 'webcodecs-dc',
             onHealth: () => undefined,
@@ -162,6 +163,20 @@ describe('startWebCodecsDcSession', () => {
                     hostDrawMs: 5005
                 },
                 new Uint8Array([99])
+            )
+        );
+        // Deltas 2 to 20 came with the keyframe, more than the decoder takes.
+        videoDc?.emitMessage(
+            encodeDhwcChunk(
+                {
+                    chunkCount: 1,
+                    chunkIdx: 0,
+                    codec: DHWC_CODEC_ID.H264_AVCC,
+                    flags: DHWC_FLAG.KEY,
+                    frameId: 24,
+                    hostDrawMs: 5009
+                },
+                new Uint8Array([24])
             )
         );
         videoDc?.emitMessage(
@@ -342,6 +357,7 @@ describe('startWebCodecsDcSession', () => {
         raf.session.stop();
     });
     test('supports raf latest-frame-wins presentation, pending-frame cleanup, decoder errors and config edge cases', async () => {
+        const health: string[] = [];
         let configStep = 0;
         const gpuBundle = createFakeWebGpu();
         const env = createFakeStreamEnv({
@@ -370,9 +386,12 @@ describe('startWebCodecsDcSession', () => {
             audio: false,
             audioRender: 'auto',
             dcAudio: false,
+            frameKeepalive: false,
             hintMs: null,
             mode: 'webcodecs-dc',
-            onHealth: () => undefined,
+            onHealth: (value): void => {
+                health.push(value);
+            },
             onIceCandidate: () => undefined,
             onKeyframeRequest: () => undefined,
             onRendering: () => undefined,
@@ -386,21 +405,6 @@ describe('startWebCodecsDcSession', () => {
         const decoder = env.decoders[0];
         const videoDc = pc?.channels.find((ch) => ch.label === 'video');
         const clockDc = pc?.channels.find((ch) => ch.label === 'clock');
-
-        videoDc?.emitMessage(
-            encodeDhwcChunk(
-                {
-                    chunkCount: 1,
-                    chunkIdx: 0,
-                    codec: 99,
-                    flags: DHWC_FLAG.KEY,
-                    frameId: 1,
-                    hostDrawMs: 10
-                },
-                new Uint8Array([1])
-            )
-        );
-        await flush();
 
         videoDc?.emitMessage(
             encodeDhwcChunk(
@@ -449,8 +453,8 @@ describe('startWebCodecsDcSession', () => {
 
         await flush();
 
-        // MAX_PENDING_DURING_CONFIG = 4 -> only keyframe 3 + deltas 4, 5, 6 decoded.
-        expect(decoder?.decodedChunks).toHaveLength(4);
+        // Keyframe 3 and the 19 deltas that waited behind it are all decoded.
+        expect(decoder?.decodedChunks).toHaveLength(20);
 
         const fSuperseded = createFakeVideoFrame(0);
         const fPresented = createFakeVideoFrame(4000);
@@ -501,7 +505,7 @@ describe('startWebCodecsDcSession', () => {
 
         const failedMetrics = await started.session.getMetrics();
 
-        expect(failedMetrics.state).toBe('failed');
+        expect(health).toEqual(['decoder-failed']);
         expect(failedMetrics.metrics).toMatchObject({
             codec: null,
             fps: null,
@@ -522,5 +526,95 @@ describe('startWebCodecsDcSession', () => {
         savedClockMsg?.({ data: new Uint8Array(0) });
         savedClockOpen?.();
         savedOnDc?.({ channel: createFakeDataChannel('video') });
+    });
+
+    test('probes prefer-hardware across all codec level candidates before falling back to no-preference or prefer-software', async () => {
+        const recorded: [string, string | undefined][] = [];
+        const env = createFakeStreamEnv({
+            isConfigSupported: async (config) => {
+                recorded.push([config.codec, config.hardwareAcceleration]);
+
+                const supported =
+                    (config.codec === 'avc1.64002a' &&
+                        config.hardwareAcceleration === 'prefer-hardware') ||
+                    (config.codec === 'avc1.640034' &&
+                        config.hardwareAcceleration === 'no-preference');
+
+                return Promise.resolve({ config, supported });
+            }
+        });
+        const stage = createFakeStage();
+        const started = await startWebCodecsDcSession(
+            env.scope,
+            stage.port,
+            dcRequest()
+        );
+        const videoDc = env.pcs[0]?.channels.find((ch) => ch.label === 'video');
+
+        videoDc?.emitMessage(
+            encodeDhwcChunk(
+                {
+                    chunkCount: 1,
+                    chunkIdx: 0,
+                    codec: DHWC_CODEC_ID.H264_ANNEXB,
+                    flags: DHWC_FLAG.KEY,
+                    frameId: 1,
+                    hostDrawMs: 100
+                },
+                new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65])
+            )
+        );
+        await flush();
+
+        expect(recorded).toEqual([
+            ['avc1.640034', 'prefer-hardware'],
+            ['avc1.64002a', 'prefer-hardware']
+        ]);
+        expect(env.decoders[0]?.configs[0]).toMatchObject({
+            codec: 'avc1.64002a',
+            hardwareAcceleration: 'prefer-hardware'
+        });
+        started.session.stop();
+
+        const fullOrder: [string, string | undefined][] = [];
+        const fullEnv = createFakeStreamEnv({
+            isConfigSupported: async (config) => {
+                fullOrder.push([config.codec, config.hardwareAcceleration]);
+
+                return Promise.resolve({ supported: false });
+            }
+        });
+        const fullSession = await startWebCodecsDcSession(
+            fullEnv.scope,
+            createFakeStage().port,
+            dcRequest()
+        );
+
+        fullEnv.pcs[0]?.channels
+            .find((ch) => ch.label === 'video')
+            ?.emitMessage(
+                encodeDhwcChunk(
+                    {
+                        chunkCount: 1,
+                        chunkIdx: 0,
+                        codec: DHWC_CODEC_ID.H264_ANNEXB,
+                        flags: DHWC_FLAG.KEY,
+                        frameId: 1,
+                        hostDrawMs: 100
+                    },
+                    new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65])
+                )
+            );
+        await flush();
+
+        expect(fullOrder).toEqual([
+            ['avc1.640034', 'prefer-hardware'],
+            ['avc1.64002a', 'prefer-hardware'],
+            ['avc1.640034', 'no-preference'],
+            ['avc1.64002a', 'no-preference'],
+            ['avc1.640034', 'prefer-software'],
+            ['avc1.64002a', 'prefer-software']
+        ]);
+        fullSession.session.stop();
     });
 });

@@ -1,3 +1,4 @@
+import { isNotSupportedError } from '../domain/report';
 import { applyReceiverLatencyHint } from './guards';
 import { createPeerIceControl, type PeerIceControl } from './peerControl';
 import type {
@@ -12,7 +13,7 @@ import type {
     StreamStartRequest,
     StreamTransceiverLike
 } from './types';
-import { attachSessionChannels } from './webrtcDataChannels';
+import { attachSessionChannels, startFrameCheck } from './webrtcDataChannels';
 import { collectWebRtcMediaMetrics } from './webrtcMediaMetrics';
 import {
     createWebRtcSessionCore,
@@ -82,6 +83,23 @@ function reapplyLatencyHints(
 }
 
 /**
+ * Start video element playback, surfacing non-AbortError rejections immediately
+ * so autoplay or playback failures do not stall into a 12 s start-timeout.
+ * @param core - WebRTC session core.
+ */
+async function startVideoPlayback(core: WebRtcSessionCore): Promise<void> {
+    try {
+        await core.video.play();
+    } catch (error) {
+        if (!core.state.stopped) {
+            core.health.reportFailed(
+                isNotSupportedError(error) ? 'unsupported' : 'start-failed'
+            );
+        }
+    }
+}
+
+/**
  * Add a remote track to the media stream, apply its receiver latency hint
  * and start playback.
  * @param core - WebRTC session core.
@@ -104,7 +122,6 @@ function handleRemoteTrack(
             event.receiver ?? transceivers.video.receiver,
             effectiveVideoHintMs(core)
         );
-        notifyRendering(core);
     } else {
         const audioReceiver = event.receiver ?? transceivers.audio?.receiver;
 
@@ -113,7 +130,7 @@ function handleRemoteTrack(
         }
     }
 
-    void core.video.play();
+    void startVideoPlayback(core);
 }
 
 /**
@@ -174,7 +191,14 @@ async function negotiateWebRtcSession(
         handleRemoteTrack(core, transceivers, event);
     };
     startVideoFrameLoop(core);
+    core.video.onFirstPicture(() => {
+        notifyRendering(core);
+    });
     core.rafTracker.start();
+
+    if (request.frameKeepalive) {
+        startFrameCheck(core);
+    }
 
     const peerControl = createPeerIceControl(
         pc,

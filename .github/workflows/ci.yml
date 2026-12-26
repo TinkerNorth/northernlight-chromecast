@@ -97,5 +97,9 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+      # Ubuntu 24.04 denies an ordinary process the user namespace the sandbox is made of.
+      - name: Allow the user namespaces Chrome's sandbox needs
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run Playwright E2E suite
         run: npm run test:e2e

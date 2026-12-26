@@ -6,7 +6,6 @@ import type {
     StreamOfferResult,
     StreamStartRequest
 } from '../../stream/types';
-import { createFakeStage } from '../../test/fakeStreamScope';
 import { createLazyStreamEngine } from '../lazyStreamEngine';
 import { flush } from './receiver.helpers';
 
@@ -14,6 +13,7 @@ const REQUEST: StreamStartRequest = {
     audio: false,
     audioRender: 'auto',
     dcAudio: false,
+    frameKeepalive: false,
     hintMs: null,
     mode: 'webrtc-media',
     onHealth: () => undefined,
@@ -117,10 +117,9 @@ function controlledLoad(): {
 }
 
 describe('createLazyStreamEngine', () => {
-    test('reports idle metrics, refuses session calls and clears the stage before any engine loads', async () => {
-        const stage = createFakeStage();
+    test('reports idle metrics, refuses session calls and ignores a stop before any engine loads', async () => {
         const control = controlledLoad();
-        const lazy = createLazyStreamEngine(control.load, stage.port);
+        const lazy = createLazyStreamEngine(control.load);
         const idle = await lazy.getMetrics();
 
         expect(idle).toEqual({
@@ -140,15 +139,13 @@ describe('createLazyStreamEngine', () => {
             lazy.setSyncDelay(40);
         }).toThrow('unknown or inactive stream session');
         lazy.stop();
-        expect(stage.clearCalls()).toBe(1);
         expect(control.loads()).toBe(0);
     });
 
     test('loads the engine on the first start and then delegates every call to it', async () => {
-        const stage = createFakeStage();
         const control = controlledLoad();
         const { calls, engine } = recordingEngine();
-        const lazy = createLazyStreamEngine(control.load, stage.port);
+        const lazy = createLazyStreamEngine(control.load);
         const started = lazy.start(REQUEST);
 
         await expect(lazy.getMetrics()).resolves.toMatchObject({
@@ -177,15 +174,13 @@ describe('createLazyStreamEngine', () => {
             'metrics',
             'stop'
         ]);
-        expect(stage.clearCalls()).toBe(0);
         expect(control.loads()).toBe(1);
     });
 
     test('rejects a start superseded by a newer start or a stop while the engine loads', async () => {
-        const stage = createFakeStage();
         const control = controlledLoad();
         const { calls, engine } = recordingEngine();
-        const lazy = createLazyStreamEngine(control.load, stage.port);
+        const lazy = createLazyStreamEngine(control.load);
         const first = lazy.start(REQUEST);
         const second = lazy.start({ ...REQUEST, sessionId: 's-2' });
 
@@ -197,23 +192,20 @@ describe('createLazyStreamEngine', () => {
         });
         expect(control.loads()).toBe(1);
 
-        const stage2 = createFakeStage();
         const control2 = controlledLoad();
-        const lazy2 = createLazyStreamEngine(control2.load, stage2.port);
+        const lazy2 = createLazyStreamEngine(control2.load);
         const stopped = lazy2.start(REQUEST);
 
         lazy2.stop();
         control2.resolve(recordingEngine().engine);
         await expect(stopped).rejects.toThrow('stream start superseded');
-        expect(stage2.clearCalls()).toBe(1);
         expect(calls).toEqual(['start:s-2']);
     });
 
     test('retries the engine load after a failed load', async () => {
-        const stage = createFakeStage();
         const control = controlledLoad();
         const { engine } = recordingEngine();
-        const lazy = createLazyStreamEngine(control.load, stage.port);
+        const lazy = createLazyStreamEngine(control.load);
         const failed = lazy.start(REQUEST);
 
         control.reject(new Error('chunk load failed'));

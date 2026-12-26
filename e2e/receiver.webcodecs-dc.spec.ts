@@ -19,10 +19,23 @@ import {
 } from '../src/domain/dhwc';
 import { DISH_NAMESPACE } from '../src/domain/protocol';
 import {
+    deliver,
     openReceiver,
+    replyTo,
     sentMessages,
-    useReceiverServer
+    useReceiverServer,
+    expectClosed
 } from './receiver.helpers';
+
+declare global {
+    interface Window {
+        /** Both ends of 'video-u', the receiver's first, and what arrived. */
+        __videoU?: {
+            readonly arrived: number[];
+            readonly ends: RTCDataChannel[];
+        };
+    }
+}
 
 useReceiverServer();
 
@@ -379,7 +392,7 @@ test('streams live WebCodecs-over-DataChannel (DHWC + DHPP) in webgl2 mode and t
     }, DISH_NAMESPACE);
 
     await expect(page.locator('#screen')).toBeVisible();
-    await expect(page.locator('#status')).toHaveText('Ready');
+    await expect(page.locator('#status')).toHaveText('Connection lost');
     await expect(page.locator('#streamStage')).toBeHidden();
 
     await expect
@@ -928,8 +941,131 @@ test('streams WebCodecs DC with render auto, unordered video-u, pinned HUD, STRE
     }, DISH_NAMESPACE);
 
     await expect(page.locator('#streamOverlay')).toBeHidden();
-    await expect(page.locator('#streamStage')).toBeHidden();
-    await expect(page.locator('#screen')).toBeVisible();
-    await expect(page.locator('#status')).toHaveText('Ready');
+    await expectClosed(page);
+    guards.assertClean();
+});
+
+test('a video-u of the receiver keeps its order and resends for 80 ms, at both ends', async ({
+    page
+}) => {
+    await page.addInitScript(() => {
+        const arrived: number[] = [];
+        const ends: RTCDataChannel[] = [];
+        const { prototype } = RTCPeerConnection;
+        const create: unknown = Reflect.get(prototype, 'createDataChannel');
+
+        window.__videoU = { arrived, ends };
+
+        /**
+         * Create a channel as the browser does, and keep hold of 'video-u':
+         * the receiver shows its channels to nobody.
+         * @param args - Label and options.
+         * @returns The channel.
+         */
+        function createDataChannel(
+            this: RTCPeerConnection,
+            ...args: unknown[]
+        ): unknown {
+            const channel: unknown =
+                typeof create === 'function'
+                    ? Reflect.apply(create, this, args)
+                    : undefined;
+
+            if (
+                channel instanceof RTCDataChannel &&
+                channel.label === 'video-u'
+            ) {
+                ends.push(channel);
+                channel.addEventListener('message', ({ data }) => {
+                    if (data instanceof ArrayBuffer) {
+                        arrived.push(new DataView(data).getUint32(0));
+                    }
+                });
+            }
+
+            return channel;
+        }
+
+        Reflect.set(prototype, 'createDataChannel', createDataChannel);
+    });
+
+    const guards = await openReceiver(page);
+
+    await page.evaluate(() => {
+        window.__testCast?.setSenders(['sender-1']);
+        window.__testCast?.emit('ready', {});
+    });
+    await deliver(page, 'sender-1', {
+        mode: 'webcodecs-dc',
+        requestId: 'start',
+        type: 'STREAM_START',
+        unorderedVideo: true
+    });
+
+    const { message: offer } = await replyTo(page, 'start');
+    const answer = await page.evaluate(async (sdp) => {
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        const gathered = new Promise<void>((resolve) => {
+            pc.onicecandidate = ({ candidate }): void => {
+                if (candidate === null) {
+                    resolve();
+                }
+            };
+        });
+
+        pc.ondatachannel = ({ channel }): void => {
+            if (channel.label !== 'video-u') {
+                return;
+            }
+
+            let sent = 0;
+
+            window.__videoU?.ends.push(channel);
+            window.setInterval(() => {
+                const message = new DataView(new ArrayBuffer(1200));
+
+                message.setUint32(0, sent);
+                sent += 1;
+                channel.send(message);
+            }, 5);
+        };
+        await pc.setRemoteDescription({ sdp, type: 'offer' });
+        await pc.setLocalDescription(await pc.createAnswer());
+        await gathered;
+
+        return pc.localDescription?.sdp ?? '';
+    }, String(offer['sdp']));
+
+    await deliver(page, 'sender-1', {
+        requestId: 'answer',
+        sdp: answer,
+        sessionId: offer['sessionId'],
+        type: 'STREAM_ANSWER'
+    });
+
+    const arrived = async (): Promise<number[]> =>
+        page.evaluate(() => window.__videoU?.arrived ?? []);
+
+    await expect
+        .poll(async () => (await arrived()).length, { timeout: 10_000 })
+        .toBeGreaterThan(200);
+    expect(
+        await page.evaluate(() =>
+            window.__videoU?.ends.map(
+                ({ maxPacketLifeTime, maxRetransmits, ordered }) => ({
+                    maxPacketLifeTime,
+                    maxRetransmits,
+                    ordered
+                })
+            )
+        )
+    ).toEqual([
+        { maxPacketLifeTime: 80, maxRetransmits: null, ordered: true },
+        { maxPacketLifeTime: 80, maxRetransmits: null, ordered: true }
+    ]);
+
+    const numbers = await arrived();
+
+    expect(numbers).toEqual([...numbers].sort((a, b) => a - b));
     guards.assertClean();
 });

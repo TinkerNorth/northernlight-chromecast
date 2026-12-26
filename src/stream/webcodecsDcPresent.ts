@@ -9,6 +9,20 @@ import type { StreamVideoFrameLike } from './types';
 const MAX_DELAYED_VIDEO_FRAMES = 32;
 
 /**
+ * Report the first picture once it is on the screen.
+ * @param ctx - Session context.
+ */
+function reportFirstPicture(ctx: DcContext): void {
+    if (ctx.state.rendered || ctx.renderer.drawnCount() === 0) {
+        return;
+    }
+
+    ctx.state.rendered = true;
+    ctx.request.onRendering();
+    ctx.health.repeatStall();
+}
+
+/**
  * Draw a decoded frame through the active renderer, always closing it, and
  * record draw and present end-to-end latency. A renderer exception counts the
  * frame as dropped instead of escaping into the decoder output or rAF loop.
@@ -35,6 +49,7 @@ export function renderAndClose(
 
     const drawEndMs = ctx.scope.performance.now();
 
+    reportFirstPicture(ctx);
     ctx.drawWindow.push(drawEndMs - drawStartMs);
 
     if (meta !== undefined) {
@@ -165,7 +180,8 @@ export function scheduleDecodedFrame(
 }
 
 /**
- * Animation-frame tick: drain due delayed frames and draw the parked raf frame.
+ * Animation-frame tick: drain due delayed frames, draw the parked raf frame and
+ * notice a first picture that a video element showed on its own time.
  * @param ctx - Session context.
  */
 export function presentOnAnimationFrame(ctx: DcContext): void {
@@ -179,6 +195,8 @@ export function presentOnAnimationFrame(ctx: DcContext): void {
         ctx.state.pendingRafEntry = null;
         renderAndClose(ctx, entry.frame, entry.meta);
     }
+
+    reportFirstPicture(ctx);
 }
 
 /**

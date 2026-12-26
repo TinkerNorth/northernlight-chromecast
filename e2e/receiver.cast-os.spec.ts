@@ -4,7 +4,8 @@ import {
     assertAllSectionsOk,
     openReceiver,
     sentMessages,
-    useReceiverServer
+    useReceiverServer,
+    expectClosed
 } from './receiver.helpers';
 
 const CHROME_90_CAST_OS_USER_AGENT =
@@ -113,7 +114,7 @@ test('refuses webcodecs-dc cleanly on a Chrome 90 Cast OS profile and still nego
     await expect(page.locator('#screen')).toBeVisible();
     await expect(page.locator('#streamStage')).toBeHidden();
     await expect(page.locator('#status')).toHaveText(
-        'Stream could not start: VideoDecoder is not supported on this device'
+        "Couldn't show the screen"
     );
     expect(
         (await page.evaluate(() => window.__testCast?.broadcasts() ?? []))
@@ -121,7 +122,9 @@ test('refuses webcodecs-dc cleanly on a Chrome 90 Cast OS profile and still nego
             .slice(-1)
     ).toEqual([
         {
+            display: { height: 720, width: 1280 },
             phase: 'ready',
+            protocol: 1,
             requestId: null,
             stream: null,
             streamFailure: {
@@ -168,7 +171,7 @@ test('refuses webcodecs-dc cleanly on a Chrome 90 Cast OS profile and still nego
                 )?.message['phase']
         )
         .toBe('ready');
-    await expect(page.locator('#status')).toHaveText('Ready');
+    await expectClosed(page);
     guards.assertClean();
 });
 

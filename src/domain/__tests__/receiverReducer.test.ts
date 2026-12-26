@@ -33,8 +33,8 @@ const CLEAR_LEAVE: ReceiverEffect = { timer: 'leave', type: 'ClearTimer' };
 
 const STOP_STREAM: readonly ReceiverEffect[] = [
     { type: 'StopOverlay' },
-    { timer: 'start', type: 'ClearTimer' },
     { timer: 'stall', type: 'ClearTimer' },
+    { timer: 'start', type: 'ClearTimer' },
     { type: 'StopStream' }
 ];
 
@@ -42,13 +42,16 @@ const HEALTHS: readonly StreamHealth[] = [
     'connection-failed',
     'decoder-failed',
     'live',
-    'stalled'
+    'stalled',
+    'start-failed',
+    'unsupported'
 ];
 
 const COMMANDS: readonly IncomingCommand[] = [
     { requestId: 'c1', type: 'PING' },
     { requestId: 'c2', type: 'PROBE' },
-    { requestId: null, type: 'STOP' },
+    { reason: null, requestId: null, type: 'STOP' },
+    { reason: 'failed', requestId: null, type: 'STOP' },
     { requestId: 'c4', type: 'STREAM_STATS' },
     { requestId: 'c5', type: 'STREAM_STOP' },
     START_COMMAND,
@@ -88,13 +91,11 @@ const EVERY_EVENT: readonly ReceiverEvent[] = [
         received('s2', command)
     ]),
     { error: 'bad', requestId: 'x', senderId: 's1', type: 'CommandRejected' },
-    { type: 'ProbeRunStarted' },
-    { label: 'screen', text: 'ok', type: 'ProbeSectionReported' },
     { report: HEALTHY_REPORT, type: 'ProbeSucceeded' },
     { message: 'probe crashed', type: 'ProbeFailed' },
     ...[1, 99].flatMap((generation): ReceiverEvent[] => [
         { generation, type: 'StreamRendering' },
-        { generation, type: 'StreamStartTimedOut' },
+        { type: 'StreamStartTimedOut' },
         { generation, type: 'StreamStallTimedOut' },
         {
             generation,
@@ -125,16 +126,13 @@ function everyState(): readonly (readonly [string, ReceiverState])[] {
         ['created', INITIAL_RECEIVER_STATE],
         ['starting', run(INITIAL_RECEIVER_STATE, [{ type: 'Started' }]).state],
         ['ready', readyState()],
-        ['probe pending', probing],
-        ['probe running', run(probing, [{ type: 'ProbeRunStarted' }]).state],
+        ['probe running', probing],
         ['stream starting', startingState()],
         ['stream live', liveState()],
         ['stream stalled', stalledState()],
         [
             'stream failed',
-            run(startingState(), [
-                { generation: 1, type: 'StreamStartTimedOut' }
-            ]).state
+            run(startingState(), [{ type: 'StreamStartTimedOut' }]).state
         ],
         ['stopped', run(liveState(), [{ type: 'ShutdownRequested' }]).state]
     ];
@@ -146,6 +144,91 @@ describe('receiver machine: the schedule', () => {
         expect(STREAM_START_TIMEOUT_MS).toBe(12_000);
         expect(STREAM_STALL_FAIL_AFTER_MS).toBe(15_000);
         expect(MAX_PROBE_WAITERS).toBe(16);
+    });
+});
+
+describe('receiver machine: STOP because the sender failed', () => {
+    const FAILED = received('s1', {
+        reason: 'failed',
+        requestId: null,
+        type: 'STOP'
+    });
+    const failed = (): ReceiverState => run(liveState(), [FAILED]).state;
+
+    test('ends the stream with a reason and closes thirty seconds later', () => {
+        for (const state of [startingState(), liveState(), stalledState()]) {
+            const result = reduceReceiver(state, FAILED);
+
+            expect(result.state).toMatchObject({
+                lifecycle: 'ready',
+                session: null,
+                streamFailure: {
+                    message: null,
+                    reason: 'sender-failed',
+                    sessionId: 's-1'
+                }
+            });
+            expect(result.effects).toEqual([...STOP_STREAM, ARM_LEAVE]);
+        }
+
+        expect(
+            run(failed(), [{ type: 'LeaveGraceElapsed' }]).effects.slice(-1)
+        ).toEqual([{ type: 'StopApplication' }]);
+    });
+
+    test.each([
+        ['on purpose', 'requested', 0],
+        ['without asking', 'other', 0],
+        ['while another stays', 'requested', 1]
+    ] as const)(
+        'keeps the line and its thirty seconds when the sender then leaves %s',
+        (_how, reason, remainingSenders) => {
+            const state = failed();
+
+            expect(
+                reduceReceiver(state, {
+                    reason,
+                    remainingSenders,
+                    senderId: 's1',
+                    type: 'SenderDisconnected'
+                })
+            ).toEqual({ effects: [], state });
+        }
+    );
+
+    test('does not close under a sender that starts meanwhile, and closes as ever after it', () => {
+        const started = reduceReceiver(failed(), received('s2', START_COMMAND));
+
+        expect(started.effects).toContainEqual(CLEAR_LEAVE);
+        expect(started.state.session?.ownerId).toBe('s2');
+        expect(
+            reduceReceiver(started.state, {
+                reason: 'requested',
+                remainingSenders: 0,
+                senderId: 's2',
+                type: 'SenderDisconnected'
+            }).state.lifecycle
+        ).toBe('stopped');
+    });
+
+    test('closes at once like any STOP when there is no stream, and is refused to a sender that does not own it', () => {
+        expect(reduceReceiver(readyState(), FAILED)).toEqual(
+            reduceReceiver(
+                readyState(),
+                received('s1', { reason: null, requestId: null, type: 'STOP' })
+            )
+        );
+
+        const live = liveState();
+        const refused = reduceReceiver(
+            live,
+            received('s2', { reason: 'failed', requestId: 'x', type: 'STOP' })
+        );
+
+        expect(refused.state).toBe(live);
+        expect(refused.effects).toMatchObject([
+            { message: { code: 'not-owner' }, type: 'Send' }
+        ]);
     });
 });
 
@@ -245,12 +328,56 @@ describe('receiver machine: life cycle and senders', () => {
 
         expect(ownerLeft.state.session).toBeNull();
         expect(ownerLeft.state.generation).toBe(2);
-        expect(ownerLeft.state.streamFailure).toBeNull();
-        expect(ownerLeft.effects).toEqual([...STOP_STREAM, CLEAR_LEAVE]);
+        expect(ownerLeft.effects).toEqual([...STOP_STREAM, ARM_LEAVE]);
         expect(lastLeft.state.session).toBeNull();
         expect(lastLeft.effects).toEqual([...STOP_STREAM, ARM_LEAVE]);
         expect(otherLeft.state.session?.sessionId).toBe('s-1');
         expect(otherLeft.effects).toEqual([CLEAR_LEAVE]);
+    });
+
+    test('an owner that vanished leaves connection-failed behind, and one that left on purpose leaves nothing', () => {
+        const left = (
+            reason: 'other' | 'requested',
+            remainingSenders: number
+        ): ReturnType<typeof reduceReceiver> =>
+            reduceReceiver(liveState(), {
+                reason,
+                remainingSenders,
+                senderId: 's1',
+                type: 'SenderDisconnected'
+            });
+        const lost = {
+            message: null,
+            reason: 'connection-failed',
+            sessionId: 's-1'
+        };
+
+        expect(left('other', 0).state.streamFailure).toEqual(lost);
+        expect(left('other', 1).state.streamFailure).toEqual(lost);
+        expect(left('requested', 0).state.streamFailure).toBeNull();
+        expect(left('requested', 1).state.streamFailure).toBeNull();
+        expect(left('requested', 1).state.session).toBeNull();
+        expect(left('requested', 1).effects.slice(-1)).toEqual([
+            { type: 'StopApplication' }
+        ]);
+    });
+
+    test('a sender that does not own the stream, or that leaves without a stream, leaves no reason behind', () => {
+        const other = reduceReceiver(liveState(), {
+            reason: 'other',
+            remainingSenders: 1,
+            senderId: 's2',
+            type: 'SenderDisconnected'
+        });
+        const idle = reduceReceiver(readyState(), {
+            reason: 'other',
+            remainingSenders: 0,
+            senderId: 's1',
+            type: 'SenderDisconnected'
+        });
+
+        expect(other.state.streamFailure).toBeNull();
+        expect(idle.state.streamFailure).toBeNull();
     });
 
     test('the grace close elapsing closes the application', () => {
@@ -267,7 +394,7 @@ describe('receiver machine: life cycle and senders', () => {
             type: 'ShutdownRequested'
         });
         const busy = run(liveState(), [
-            received('s2', { requestId: 'p1', type: 'PROBE' }),
+            received('s1', { requestId: 'p1', type: 'PROBE' }),
             { type: 'ShutdownRequested' }
         ]);
 
@@ -295,7 +422,6 @@ describe('receiver machine: life cycle and senders', () => {
     test('shutdown forgets the cached report', () => {
         const cached = run(readyState(), [
             received('s1', { requestId: 'p1', type: 'PROBE' }),
-            { type: 'ProbeRunStarted' },
             { report: HEALTHY_REPORT, type: 'ProbeSucceeded' }
         ]).state;
 
@@ -319,7 +445,7 @@ describe('receiver machine: life cycle and senders', () => {
 });
 
 describe('receiver machine: commands', () => {
-    test('PING is answered with the status and STREAM_STATS with metrics, for any sender', () => {
+    test('PING is answered with the status for any sender, also while a stream is live', () => {
         const state = liveState();
 
         expect(
@@ -331,17 +457,105 @@ describe('receiver machine: commands', () => {
             effects: [{ requestId: 'p1', senderId: 's2', type: 'ReplyStatus' }],
             state
         });
+    });
+
+    test.each([
+        ['starting', startingState()],
+        ['live', liveState()],
+        ['stalled', stalledState()]
+    ])(
+        'only the owner of a %s stream may STOP, STREAM_STATS or PROBE',
+        (_stage, state) => {
+            const commands: readonly IncomingCommand[] = [
+                { reason: null, requestId: 'r2', type: 'STOP' },
+                { requestId: 'r2', type: 'STREAM_STATS' },
+                { requestId: 'r2', type: 'PROBE' }
+            ];
+
+            for (const command of commands) {
+                expect(
+                    reduceReceiver(state, received('s2', command)),
+                    command.type
+                ).toEqual({
+                    effects: [
+                        {
+                            message: {
+                                code: 'not-owner',
+                                message: 'stream is owned by another sender',
+                                requestId: 'r2',
+                                type: 'ERROR'
+                            },
+                            senderId: 's2',
+                            type: 'Send'
+                        }
+                    ],
+                    state
+                });
+            }
+
+            expect(
+                reduceReceiver(
+                    state,
+                    received('s1', {
+                        reason: null,
+                        requestId: null,
+                        type: 'STOP'
+                    })
+                ).effects.slice(-1)
+            ).toEqual([{ type: 'StopApplication' }]);
+            expect(
+                reduceReceiver(
+                    state,
+                    received('s1', { requestId: 'm1', type: 'STREAM_STATS' })
+                ).effects
+            ).toEqual([
+                { requestId: 'm1', senderId: 's1', type: 'ReplyMetrics' }
+            ]);
+            expect(
+                reduceReceiver(
+                    state,
+                    received('s1', { requestId: 'p1', type: 'PROBE' })
+                ).effects
+            ).toEqual([{ type: 'StartProbe' }]);
+        }
+    );
+
+    test('a second sender gets no cached report while a stream is live', () => {
+        const cached = run(readyState(), [
+            received('s1', { requestId: 'p1', type: 'PROBE' }),
+            { report: HEALTHY_REPORT, type: 'ProbeSucceeded' },
+            received('s1', START_COMMAND)
+        ]).state;
+
+        expect(
+            reduceReceiver(
+                cached,
+                received('s2', { requestId: 'p2', type: 'PROBE' })
+            ).effects
+        ).toMatchObject([{ message: { code: 'not-owner' }, senderId: 's2' }]);
+    });
+
+    test('with no stream, any sender may STOP, STREAM_STATS or PROBE', () => {
+        const state = readyState();
+
+        expect(
+            reduceReceiver(
+                state,
+                received('s2', { reason: null, requestId: null, type: 'STOP' })
+            ).state.lifecycle
+        ).toBe('stopped');
         expect(
             reduceReceiver(
                 state,
                 received('s2', { requestId: 'm1', type: 'STREAM_STATS' })
-            )
-        ).toEqual({
-            effects: [
-                { requestId: 'm1', senderId: 's2', type: 'ReplyMetrics' }
-            ],
-            state
-        });
+            ).effects
+        ).toEqual([{ requestId: 'm1', senderId: 's2', type: 'ReplyMetrics' }]);
+        expect(
+            reduceReceiver(
+                state,
+                received('s2', { requestId: 'p1', type: 'PROBE' })
+            ).effects
+        ).toEqual([{ type: 'StartProbe' }]);
     });
 
     test('a message that did not parse is answered with an invalid-command ERROR', () => {
@@ -377,7 +591,7 @@ describe('receiver machine: commands', () => {
         ]).state;
         const result = reduceReceiver(
             probing,
-            received('s1', { requestId: null, type: 'STOP' })
+            received('s1', { reason: null, requestId: null, type: 'STOP' })
         );
 
         expect(result.state.lifecycle).toBe('stopped');
@@ -394,7 +608,7 @@ describe('receiver machine: commands', () => {
 describe('receiver machine: totality', () => {
     test('every state-event pair is total: a frozen reduction always comes back', () => {
         const lifecycles = ['created', 'ready', 'starting', 'stopped'];
-        const probes = ['idle', 'pending', 'running'];
+        const probes = ['idle', 'running'];
         const stages = ['live', 'stalled', 'starting'];
 
         for (const [name, state] of everyState()) {

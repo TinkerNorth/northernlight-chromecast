@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -20,13 +20,78 @@
     </head>
     <body>
         <main id="screen" class="screen">
-            <header class="brand">
-                <div class="brandTitle">Dish</div>
-                <div class="brandSubtitle">Cast receiver</div>
-            </header>
-            <div id="status" class="status" role="status">Starting</div>
-            <ol id="rows" class="rows"></ol>
-            <footer id="version" class="footer"></footer>
+            <svg
+                class="glyph"
+                viewBox="0 0 200 200"
+                aria-hidden="true"
+                fill="currentColor"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+            >
+                <defs>
+                    <g id="dishWaves">
+                        <path d="M110.95 49.11A12 12 0 0 1 122.8 55.41" />
+                        <path d="M109.49 35.19A26 26 0 0 1 135.16 48.84" />
+                        <path d="M107.82 19.27A42 42 0 0 1 149.29 41.33" />
+                    </g>
+                </defs>
+                <mask id="dishCut" maskUnits="userSpaceOnUse">
+                    <rect width="200" height="200" fill="#fff" />
+                    <g fill="#000">
+                        <ellipse
+                            cx="100"
+                            cy="84"
+                            rx="55"
+                            ry="21"
+                            transform="rotate(28 100 84)"
+                        />
+                        <path d="M88 118h24L68 196H46z" />
+                        <path d="M88 118h24l42 78h-22z" />
+                        <rect x="42" y="182" width="116" height="14" rx="3" />
+                    </g>
+                    <use
+                        href="#dishWaves"
+                        fill="none"
+                        stroke="#000"
+                        stroke-width="14"
+                    />
+                </mask>
+                <g
+                    mask="url(#dishCut)"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="10"
+                >
+                    <path
+                        d="M85.5 25.4L82.06 7.73h35.88L114.5 25.4a76 76 0 0 1 28 11.59l10.06-14.92 25.37 25.37-14.92 10.06a76 76 0 0 1 11.59 28l17.67-3.44v35.88l-17.67-3.44a76 76 0 0 1-11.59 28l14.92 10.06-25.37 25.37-10.06-14.92a76 76 0 0 1-28 11.59l3.44 17.67H82.06l3.44-17.67a76 76 0 0 1-28-11.59l-10.06 14.92-25.37-25.37 14.92-10.06a76 76 0 0 1-11.59-28L7.73 117.94V82.06L25.4 85.5a76 76 0 0 1 11.59-28L22.07 47.44l25.37-25.37L57.5 36.99a76 76 0 0 1 28-11.59z"
+                    />
+                    <circle cx="100" cy="100" r="58" />
+                </g>
+                <use
+                    href="#dishWaves"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="5"
+                />
+                <rect x="98" y="108" width="4" height="20" />
+                <path d="M96 124h8L64 188H52z" />
+                <path d="M96 124h8l44 64h-12z" />
+                <rect x="46" y="186" width="108" height="6" rx="1.5" />
+                <g transform="rotate(28 100 84)">
+                    <ellipse cx="100" cy="84" rx="48" ry="14" />
+                    <ellipse
+                        cx="100"
+                        cy="84"
+                        rx="38"
+                        ry="8"
+                        class="glyphHighlight"
+                    />
+                    <circle cx="100" cy="84" r="3.5" />
+                    <rect x="98.5" y="66" width="3" height="18" />
+                    <path d="M92 58h16l-4 10h-8z" />
+                </g>
+            </svg>
+            <div id="status" class="status" role="status"></div>
         </main>
         <div id="streamStage" class="streamStage" hidden></div>
         <aside

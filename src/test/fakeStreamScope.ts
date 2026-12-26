@@ -34,6 +34,7 @@ import type {
 } from '../stream/types';
 
 export interface FakeDataChannelInit {
+    readonly maxPacketLifeTime?: number;
     readonly maxRetransmits?: number;
     readonly ordered?: boolean;
 }
@@ -87,6 +88,7 @@ export function createFakeDataChannel(
         },
         init,
         label,
+        ...init,
         onmessage: null,
         onopen: null,
         get readyState(): string {
@@ -388,6 +390,7 @@ export interface FakeWebGl2Bundle {
     readonly gl: StreamWebGl2ContextLike;
     readonly lostCount: () => number;
     readonly ops: string[];
+    readonly setLost: (isLost: boolean) => void;
 }
 
 export interface FakeWebGl2Options {
@@ -407,6 +410,7 @@ export function createFakeWebGl2(
     options: FakeWebGl2Options = {}
 ): FakeWebGl2Bundle {
     const ops: string[] = [];
+    let isContextLost = false;
     let lost = 0;
 
     const gl: StreamWebGl2ContextLike = {
@@ -487,6 +491,7 @@ export function createFakeWebGl2(
             return true;
         },
         getUniformLocation: (): unknown => ({ kind: 'uniform' }),
+        isContextLost: (): boolean => isContextLost,
         LINEAR: 9729,
         LINK_STATUS: 35_714,
         linkProgram: (): void => {
@@ -525,7 +530,10 @@ export function createFakeWebGl2(
     return {
         gl,
         lostCount: (): number => lost,
-        ops
+        ops,
+        setLost: (isLost): void => {
+            isContextLost = isLost;
+        }
     };
 }
 
@@ -534,6 +542,7 @@ export interface FakeWebGpuBundle {
     readonly context: StreamWebGpuContextLike;
     readonly destroyedCount: () => number;
     readonly device: StreamGpuDeviceLike;
+    readonly loseDevice: () => void;
     readonly ops: string[];
     readonly unconfiguredCount: () => number;
 }
@@ -546,6 +555,7 @@ export interface FakeWebGpuBundle {
 export function createFakeWebGpu(withUnconfigure = true): FakeWebGpuBundle {
     const ops: string[] = [];
     let destroyed = 0;
+    let resolveLost: () => void = (): void => undefined;
     let unconfigured = 0;
 
     const device: StreamGpuDeviceLike = {
@@ -580,6 +590,9 @@ export function createFakeWebGpu(withUnconfigure = true): FakeWebGpuBundle {
 
             return { kind: 'extTex' };
         },
+        lost: new Promise<void>((resolve) => {
+            resolveLost = resolve;
+        }),
         queue: {
             submit: (): void => {
                 ops.push('submit');
@@ -619,6 +632,9 @@ export function createFakeWebGpu(withUnconfigure = true): FakeWebGpuBundle {
         context,
         destroyedCount: (): number => destroyed,
         device,
+        loseDevice: (): void => {
+            resolveLost();
+        },
         ops,
         unconfiguredCount: (): number => unconfigured
     };
@@ -633,8 +649,8 @@ export interface FakeAudioHandle extends StreamAudioHandle {
 
 export interface FakeStageBundle {
     readonly audioHandles: FakeAudioHandle[];
-    readonly clearCalls: () => number;
     readonly drawnFrames: unknown[];
+    readonly emitFirstPicture: () => void;
     readonly emitRvfc: (now: number, meta: VideoFrameMetadataLike) => void;
     readonly pauseCalls: () => number;
     readonly playCalls: () => number;
@@ -643,11 +659,14 @@ export interface FakeStageBundle {
         quality: VideoPlaybackQualityLike | null
     ) => void;
     readonly srcObjects: unknown[];
+    /** How often a video or canvas was taken off the stage. */
+    readonly surfaceUnmounts: () => number;
 }
 
 export interface FakeStageOptions {
     readonly canvasContext?: ((contextId: string) => unknown) | undefined;
     readonly hasRvfc?: boolean | undefined;
+    readonly play?: (() => Promise<void>) | undefined;
 }
 
 /**
@@ -661,7 +680,7 @@ export function createFakeStage(
     const audioHandles: FakeAudioHandle[] = [];
     const drawnFrames: unknown[] = [];
     const srcObjects: unknown[] = [];
-    let clears = 0;
+    let firstPictureCb: (() => void) | null = null;
     let height = 0;
     let nextRvfcId = 1;
     let pauses = 0;
@@ -669,6 +688,7 @@ export function createFakeStage(
     let plays = 0;
     let rvfcCb: ((now: number, meta: VideoFrameMetadataLike) => void) | null =
         null;
+    let surfaceUnmounts = 0;
     let width = 0;
 
     const canvas: StreamCanvasHandle = {
@@ -692,6 +712,9 @@ export function createFakeStage(
         resize: (nextWidth: number, nextHeight: number): void => {
             width = nextWidth;
             height = nextHeight;
+        },
+        unmount: (): void => {
+            surfaceUnmounts += 1;
         }
     };
     const video: StreamVideoHandle = {
@@ -701,11 +724,18 @@ export function createFakeStage(
         getPlaybackQuality: (): VideoPlaybackQualityLike | null =>
             playbackQuality,
         hasRvfc: (): boolean => options.hasRvfc !== false,
+        onFirstPicture: (listener): void => {
+            firstPictureCb = listener;
+        },
         pause: (): void => {
             pauses += 1;
         },
         play: async (): Promise<void> => {
             plays += 1;
+
+            if (options.play !== undefined) {
+                return options.play();
+            }
 
             return Promise.resolve();
         },
@@ -720,13 +750,21 @@ export function createFakeStage(
         },
         setSrcObject: (stream: unknown): void => {
             srcObjects.push(stream);
+        },
+        unmount: (): void => {
+            surfaceUnmounts += 1;
         }
     };
 
     return {
         audioHandles,
-        clearCalls: (): number => clears,
         drawnFrames,
+        emitFirstPicture: (): void => {
+            const listener = firstPictureCb;
+
+            firstPictureCb = null;
+            listener?.();
+        },
         emitRvfc: (now, meta): void => {
             const listener = rvfcCb;
 
@@ -736,9 +774,6 @@ export function createFakeStage(
         pauseCalls: (): number => pauses,
         playCalls: (): number => plays,
         port: {
-            clear: (): void => {
-                clears += 1;
-            },
             mountAudio: (): StreamAudioHandle => {
                 const audioSrcObjects: unknown[] = [];
                 let audioPauses = 0;
@@ -775,7 +810,8 @@ export function createFakeStage(
         setPlaybackQuality: (quality): void => {
             playbackQuality = quality;
         },
-        srcObjects
+        srcObjects,
+        surfaceUnmounts: (): number => surfaceUnmounts
     };
 }
 

@@ -1,5 +1,9 @@
 import type { CastRuntimePort } from '../cast/types';
-import { DISH_NAMESPACE, type OutgoingMessage } from '../domain/protocol';
+import {
+    DISH_NAMESPACE,
+    type DisplaySize,
+    type OutgoingMessage
+} from '../domain/protocol';
 import {
     INITIAL_RECEIVER_STATE,
     type ReceiverEvent,
@@ -8,6 +12,7 @@ import {
 } from '../domain/receiverState';
 import type { ScreenView, StatusSnapshot } from '../domain/receiverView';
 import { deepFreeze } from '../domain/report';
+import type { ScreenWords } from '../domain/words';
 import type { ProbeCancelController, ProbeRunner } from '../probe/runProbe';
 import type { StreamEnginePort } from '../stream/types';
 import type { ScreenRenderer } from '../ui/screen';
@@ -20,12 +25,14 @@ export interface TimerPort {
 
 export interface ReceiverDependencies {
     readonly castRuntime: CastRuntimePort;
+    readonly display: DisplaySize | null;
     readonly hud: StreamHudPort;
     readonly renderer: ScreenRenderer;
     readonly runProbe: ProbeRunner;
     readonly streamEngine: StreamEnginePort;
     readonly timers: TimerPort;
     readonly version: string;
+    readonly words: ScreenWords;
 }
 
 /**

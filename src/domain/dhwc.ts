@@ -135,6 +135,63 @@ export function lookupDhwcCodec(codecId: number): DhwcCodecSpec | null {
 }
 
 /**
+ * Reverse the 32 bits of an unsigned integer for ISO/IEC 14496-15 Annex E.3
+ * HEVC general_profile_compatibility_flags formatting.
+ * @param value - 32-bit unsigned integer.
+ * @returns Bit-reversed 32-bit unsigned integer.
+ */
+function reverseBits32(value: number): number {
+    let reversed = 0;
+
+    for (let bit = 0; bit < 32; bit += 1) {
+        reversed = ((reversed << 1) | ((value >>> bit) & 1)) >>> 0;
+    }
+
+    return reversed;
+}
+
+/**
+ * Parse an ISO/IEC 14496-15 hvcC configuration record into a WebCodecs hvc1
+ * codec string carrying profile space, profile idc, bit-reversed compatibility
+ * flags, tier (L or H), level idc and trimmed constraint indicator bytes.
+ * @param description - hvcC record bytes (at least 13 bytes, version 1).
+ * @returns Exact hvc1 codec string, or null when profile or level is invalid.
+ */
+function parseHvccCodec(description: Uint8Array): string | null {
+    const view = new DataView(description.buffer, description.byteOffset, 13);
+    const level = view.getUint8(12);
+    const profileByte = view.getUint8(1);
+    const profileIdc = profileByte & 0x1f;
+    const compatFlags = view.getUint32(2, false);
+
+    if (level === 0 || (profileIdc === 0 && compatFlags === 0)) {
+        return null;
+    }
+
+    const space = (profileByte >> 6) & 0x03;
+    const profileSpace = space === 0 ? '' : String.fromCharCode(64 + space);
+    const tier = (profileByte & 0x20) !== 0 ? 'H' : 'L';
+    const compatHex = reverseBits32(compatFlags).toString(16).toUpperCase();
+    let constraintEnd = 6;
+
+    while (constraintEnd > 0 && view.getUint8(5 + constraintEnd) === 0) {
+        constraintEnd -= 1;
+    }
+
+    let constraints = '';
+
+    for (let index = 0; index < constraintEnd; index += 1) {
+        constraints += `.${view
+            .getUint8(6 + index)
+            .toString(16)
+            .toUpperCase()
+            .padStart(2, '0')}`;
+    }
+
+    return `hvc1.${profileSpace}${profileIdc}.${compatHex}.${tier}${level}${constraints}`;
+}
+
+/**
  * Parse an exact WebCodecs codec string from an ISO avcC or hvcC description.
  * @param spec - DHWC video codec specification.
  * @param description - Optional codec configuration record bytes.
@@ -170,15 +227,7 @@ function parseExactDhwcCodec(
         description.byteLength >= 13 &&
         description[0] === 1
     ) {
-        const level = new DataView(
-            description.buffer,
-            description.byteOffset,
-            13
-        ).getUint8(12);
-
-        if (level > 0) {
-            return `hvc1.1.6.L${level}.B0`;
-        }
+        return parseHvccCodec(description);
     }
 
     return null;

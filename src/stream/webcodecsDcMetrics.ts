@@ -36,6 +36,7 @@ function buildDcMetrics(ctx: DcContext): WebCodecsDcMetrics {
         audioFramesDropped: audio.audioFramesDropped,
         audioOutputLatencyMs: audio.audioOutputLatencyMs,
         audioRender: audio.audioRender,
+        channelsRefused: state.channelsRefused,
         codec: lookupDhwcCodec(state.decoderConfiguredCodec)?.name ?? null,
         decodeP50Ms: decodeStats.p50,
         decodeP95Ms: decodeStats.p95,
@@ -63,7 +64,7 @@ function buildDcMetrics(ctx: DcContext): WebCodecsDcMetrics {
 
 /**
  * Read a frozen metrics snapshot: a closed snapshot once stopped, otherwise
- * full telemetry with 'failed' state after decoder recovery is exhausted.
+ * full telemetry.
  * @param ctx - Session context.
  * @param pc - Session RTCPeerConnection.
  * @returns Frozen StreamMetricsSnapshot.
@@ -87,6 +88,6 @@ export function readDcMetricsSnapshot(
         metrics,
         mode: 'webcodecs-dc',
         sessionId: ctx.request.sessionId,
-        state: ctx.state.decoderFailed ? 'failed' : mapPeerState(pc)
+        state: mapPeerState(pc)
     });
 }

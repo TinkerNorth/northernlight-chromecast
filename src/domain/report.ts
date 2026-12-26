@@ -11,7 +11,7 @@ export type SectionOutcome =
     | { readonly ok: true; readonly value: JsonValue }
     | { readonly error: string; readonly ok: false };
 
-export const SECTION_NAMES = Object.freeze([
+export const SECTION_NAMES = /* @__PURE__ */ Object.freeze([
     'identity',
     'screen',
     'frameRate',

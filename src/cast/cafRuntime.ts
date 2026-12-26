@@ -11,6 +11,83 @@ import type {
     CastSystemCallbacks
 } from './types';
 
+const UHD_CAN_DISPLAY_TYPES: readonly (readonly [string, string])[] =
+    Object.freeze([
+        ['video/mp4', 'avc1.640033'],
+        ['video/mp4', 'hev1.1.6.L150.B0'],
+        ['video/webm', 'vp09.00.51.08']
+    ]);
+
+/**
+ * Read an explicit 4K flag from CAF's getDeviceCapabilities(), when exposed.
+ * @param caf - Injected Google Cast CAF global namespace.
+ * @param context - CAF receiver context.
+ * @returns True or false when a boolean capability flag exists, else null.
+ */
+function read4kCapabilityFlag(
+    caf: CafGlobal,
+    context: CafContextLike
+): boolean | null {
+    const caps = context.getDeviceCapabilities?.();
+
+    if (typeof caps !== 'object' || caps === null) {
+        return null;
+    }
+
+    const devCaps = caf.framework.system.DeviceCapabilities;
+    const rawKey: unknown =
+        devCaps === undefined
+            ? undefined
+            : Reflect.get(devCaps, 'IS_4K_SUPPORTED');
+    const key = typeof rawKey === 'string' ? rawKey : 'is_4k_supported';
+    const value: unknown = Reflect.get(caps, key);
+
+    return typeof value === 'boolean' ? value : null;
+}
+
+/**
+ * Query Cast's native platform canDisplayType() at 3840x2160. CAF's
+ * context.canDisplayType() returns true unconditionally outside Cast hardware
+ * (when cast.__platform__.canDisplayType is absent), so this only queries when
+ * the native platform hook exists.
+ * @param caf - Injected Google Cast CAF global namespace.
+ * @param context - CAF receiver context.
+ * @returns True when the Cast platform reports 3840x2160 display support.
+ */
+function canDisplay4k(caf: CafGlobal, context: CafContextLike): boolean {
+    const platform: unknown = Reflect.get(caf, '__platform__');
+    const hasPlatform =
+        typeof platform === 'object' &&
+        platform !== null &&
+        typeof Reflect.get(platform, 'canDisplayType') === 'function';
+    const check = context.canDisplayType;
+
+    if (!hasPlatform || check === undefined) {
+        return false;
+    }
+
+    return UHD_CAN_DISPLAY_TYPES.some(([mime, codec]) =>
+        Reflect.apply(check, context, [mime, codec, 3840, 2160])
+    );
+}
+
+/**
+ * Ask CAF whether the Cast device and connected display support 4K output.
+ * Checks getDeviceCapabilities() for IS_4K_SUPPORTED when exposed, then falls
+ * back to Cast's native canDisplayType() at 3840x2160.
+ * @param caf - Injected Google Cast CAF global namespace.
+ * @returns True when 4K display support is reported, else false.
+ */
+export function readCaf4kSupport(caf: CafGlobal): boolean {
+    try {
+        const context = caf.framework.CastReceiverContext.getInstance();
+
+        return read4kCapabilityFlag(caf, context) ?? canDisplay4k(caf, context);
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Map a CAF SENDER_DISCONNECTED event to a domain disconnect kind. CAF hands
  * every system listener the base event type, so the reason is read at run time.

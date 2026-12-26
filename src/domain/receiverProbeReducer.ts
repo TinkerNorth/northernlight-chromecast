@@ -96,47 +96,9 @@ export function reduceProbeCommand(
         return reduction(withState(state, { probeWaiters }));
     }
 
-    return reduction(withState(state, { probe: 'pending', probeWaiters }), [
+    return reduction(withState(state, { probe: 'running', probeWaiters }), [
         { type: 'StartProbe' }
     ]);
-}
-
-/**
- * Move a requested probe run to running and start a fresh list of rows.
- * @param state - Current state.
- * @returns Reduction.
- */
-export function reduceProbeRunStarted(state: ReceiverState): Reduction {
-    if (state.probe !== 'pending') {
-        return reduction(state);
-    }
-
-    return reduction(
-        withState(state, { probe: 'running', probeRows: Object.freeze([]) })
-    );
-}
-
-/**
- * Record one finished probe section as a screen row while the run is live.
- * @param state - Current state.
- * @param label - Section name.
- * @param text - One-line section summary.
- * @returns Reduction.
- */
-export function reduceProbeSection(
-    state: ReceiverState,
-    label: string,
-    text: string
-): Reduction {
-    if (state.probe !== 'running') {
-        return reduction(state);
-    }
-
-    return reduction(
-        withState(state, {
-            probeRows: Object.freeze([...state.probeRows, { label, text }])
-        })
-    );
 }
 
 /**
@@ -195,4 +157,21 @@ export function reduceProbeFailed(
             type: 'ERROR'
         }))
     );
+}
+
+/**
+ * Cancel a probe because a stream takes its place: the two would share one
+ * main thread.
+ * @param state - Current state.
+ * @returns Reduction, with no effects when no probe runs.
+ */
+export function cancelProbe(state: ReceiverState): Reduction {
+    const { effects, state: next } = reduceProbeFailed(
+        state,
+        'probe cancelled by a stream'
+    );
+
+    return next === state
+        ? reduction(state)
+        : reduction(next, [...effects, { type: 'CancelProbe' }]);
 }

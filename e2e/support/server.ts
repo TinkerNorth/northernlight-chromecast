@@ -1,30 +1,17 @@
-import { existsSync, readFileSync } from 'node:fs';
 import {
     createServer,
     type IncomingMessage,
     type ServerResponse
 } from 'node:http';
-import {
-    extname,
-    join,
-    normalize,
-    resolve as resolvePath,
-    sep
-} from 'node:path';
+import { resolve as resolvePath } from 'node:path';
 import { inflateSync } from 'node:zlib';
 import { expect, type Page } from '@playwright/test';
 import { REPORT_PATH } from '../../src/domain/reportTarget';
+import { assertBuiltDistExists, readDistFile } from './distFiles';
 
 export const DIST_DIR = resolvePath(process.cwd(), 'dist');
 
-export const CAF_SDK_URL =
-    'https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js';
-
-const MIME_TYPES: Readonly<Record<string, string>> = {
-    '.css': 'text/css; charset=utf-8',
-    '.html': 'text/html; charset=utf-8',
-    '.js': 'application/javascript; charset=utf-8'
-};
+export { CAF_SDK_URL, CAF_STUB } from './cafStub';
 
 export interface ReceivedReport {
     readonly device: string | null;
@@ -43,6 +30,8 @@ export interface TestServer {
 
 export interface PageGuardCleanOptions {
     readonly allowedConsoleErrorPrefixes?: readonly string[];
+    /** Exactly the uncaught errors the test expects, by message. */
+    readonly expectedPageErrors?: readonly string[];
 }
 
 export interface PageGuards {
@@ -174,7 +163,9 @@ export function attachPageGuards(
                     !allowedPrefixes.some((prefix) => text.startsWith(prefix))
             );
 
-            expect(pageErrors, 'unexpected page errors').toEqual([]);
+            expect(pageErrors, 'unexpected page errors').toEqual(
+                options?.expectedPageErrors ?? []
+            );
             expect(
                 unexpectedConsoleErrors,
                 'unexpected console errors'
@@ -213,25 +204,6 @@ function decodeReport(format: string | null, data: string): unknown {
     }
 
     return JSON.parse(text);
-}
-
-/**
- * Verify that the built dist directory and both HTML entry points exist.
- */
-function assertBuiltDistExists(): void {
-    const requiredPaths = [
-        DIST_DIR,
-        join(DIST_DIR, 'index.html'),
-        join(DIST_DIR, 'probe.html')
-    ];
-
-    for (const requiredPath of requiredPaths) {
-        if (!existsSync(requiredPath)) {
-            throw new Error(
-                `Built artifact missing at ${requiredPath}; run "npm run build" before E2E tests.`
-            );
-        }
-    }
 }
 
 /**
@@ -288,24 +260,13 @@ function handle(
         return;
     }
 
-    const path = normalize(join(DIST_DIR, url.pathname));
+    const file = readDistFile(DIST_DIR, url.pathname);
 
-    if (path !== DIST_DIR && !path.startsWith(`${DIST_DIR}${sep}`)) {
-        response.writeHead(403).end();
-
-        return;
-    }
-
-    try {
-        const body = readFileSync(path);
-
-        response.writeHead(200, {
-            'Content-Type':
-                MIME_TYPES[extname(path)] ?? 'application/octet-stream'
-        });
-        response.end(body);
-    } catch {
-        response.writeHead(404).end();
+    if (file.status === 200) {
+        response.writeHead(200, { 'Content-Type': file.contentType });
+        response.end(file.body);
+    } else {
+        response.writeHead(file.status).end();
     }
 }
 
@@ -314,7 +275,7 @@ function handle(
  * @returns The server's address, its reports and a close function.
  */
 export async function startServer(): Promise<TestServer> {
-    assertBuiltDistExists();
+    assertBuiltDistExists(DIST_DIR);
 
     const reports: ReceivedReport[] = [];
     const server = createServer((request, response) => {
@@ -363,138 +324,3 @@ export async function startServer(): Promise<TestServer> {
         reports
     };
 }
-
-/**
- * Browser-side stand-in for the Cast Application Framework. It records what
- * the receiver starts with and sends (replies to one sender apart from
- * broadcasts to all, plus every application state text), enforces
- * registration before start and the 64 KB custom message payload limit,
- * tracks active listeners, and lets tests deliver messages and system events.
- */
-export const CAF_STUB = `
-(() => {
-    const applicationStates = [];
-    const broadcasts = [];
-    const customListeners = new Map();
-    const systemListeners = new Map();
-    const sent = [];
-    let listenerAddedAfterStart = false;
-    let senders = [{ id: 'sender-1' }];
-    let started = null;
-    let stops = 0;
-    const listenersFor = (map, key) => {
-        if (!map.has(key)) {
-            map.set(key, new Set());
-        }
-        return map.get(key);
-    };
-    const countListeners = (map) => {
-        let total = 0;
-        for (const set of map.values()) {
-            total += set.size;
-        }
-        return total;
-    };
-    const context = {
-        addCustomMessageListener: (namespace, listener) => {
-            if (started !== null) {
-                listenerAddedAfterStart = true;
-            }
-            listenersFor(customListeners, namespace).add(listener);
-        },
-        addEventListener: (type, listener) => {
-            if (started !== null) {
-                listenerAddedAfterStart = true;
-            }
-            listenersFor(systemListeners, type).add(listener);
-        },
-        getSenders: () => senders.slice(),
-        removeCustomMessageListener: (namespace, listener) => {
-            listenersFor(customListeners, namespace).delete(listener);
-        },
-        removeEventListener: (type, listener) => {
-            listenersFor(systemListeners, type).delete(listener);
-        },
-        sendCustomMessage: (namespace, senderId, message) => {
-            const payload =
-                typeof message === 'string'
-                    ? message
-                    : JSON.stringify(message);
-            if (new TextEncoder().encode(payload).byteLength > 65536) {
-                throw new Error('CAF custom message exceeds 65536 bytes');
-            }
-            if (senderId === undefined) {
-                broadcasts.push(
-                    JSON.parse(JSON.stringify({ message, namespace }))
-                );
-                return;
-            }
-            sent.push(
-                JSON.parse(JSON.stringify({ message, namespace, senderId }))
-            );
-        },
-        setApplicationState: (statusText) => {
-            applicationStates.push(statusText);
-        },
-        start: (options) => {
-            started = {
-                customNamespaces: options.customNamespaces,
-                disableIdleTimeout: options.disableIdleTimeout,
-                skipPlayersLoad: options.skipPlayersLoad
-            };
-        },
-        stop: () => {
-            stops += 1;
-        }
-    };
-    class CastReceiverOptions {}
-    window.cast = {
-        framework: {
-            CastReceiverContext: { getInstance: () => context },
-            CastReceiverOptions,
-            system: {
-                DisconnectReason: {
-                    REQUESTED_BY_SENDER: 'requested_by_sender'
-                },
-                EventType: {
-                    READY: 'ready',
-                    SENDER_CONNECTED: 'senderconnected',
-                    SENDER_DISCONNECTED: 'senderdisconnected',
-                    SHUTDOWN: 'shutdown'
-                },
-                MessageType: {
-                    JSON: 'json',
-                    STRING: 'string'
-                }
-            }
-        }
-    };
-    window.__testCast = {
-        applicationStates: () => applicationStates.slice(),
-        broadcasts: () => broadcasts.slice(),
-        deliver: (namespace, senderId, data) => {
-            for (const listener of [
-                ...listenersFor(customListeners, namespace)
-            ]) {
-                listener({ data, senderId, type: 'message' });
-            }
-        },
-        emit: (type, fields) => {
-            for (const listener of [...listenersFor(systemListeners, type)]) {
-                listener(Object.assign({ type }, fields));
-            }
-        },
-        listenerAddedAfterStart: () => listenerAddedAfterStart,
-        listenerCounts: () => ({
-            custom: countListeners(customListeners),
-            system: countListeners(systemListeners)
-        }),
-        sent: () => sent.slice(),
-        setSenders: (ids) => {
-            senders = ids.map((id) => ({ id }));
-        },
-        started: () => started,
-        stops: () => stops
-    };
-})();
-`;

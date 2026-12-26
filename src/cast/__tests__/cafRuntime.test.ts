@@ -1,6 +1,10 @@
 import { describe, expect, test, vi } from 'vitest';
 import type { OutgoingMessage } from '../../domain/protocol';
-import { createCafRuntime, readDisconnectKind } from '../cafRuntime';
+import {
+    createCafRuntime,
+    readCaf4kSupport,
+    readDisconnectKind
+} from '../cafRuntime';
 import type {
     CafEventType,
     CafGlobal,
@@ -179,7 +183,9 @@ function createFakeCaf(): FakeCaf {
 }
 
 const STATUS: OutgoingMessage = {
+    display: { height: 1080, width: 1920 },
     phase: 'ready',
+    protocol: 1,
     requestId: null,
     stream: null,
     streamFailure: null,
@@ -433,5 +439,219 @@ describe('createCafRuntime', () => {
         expect(disconnected).toEqual([
             { reason: 'requested', remainingSenders: 1, senderId: 's1' }
         ]);
+    });
+});
+
+describe('readCaf4kSupport', () => {
+    test('returns false when CAF exposes neither capability flags nor native canDisplayType', () => {
+        const fake = createFakeCaf();
+
+        expect(readCaf4kSupport(fake.caf)).toBe(false);
+    });
+
+    test('reads IS_4K_SUPPORTED via DeviceCapabilities or default is_4k_supported key from getDeviceCapabilities()', () => {
+        const withEnumTrue = createFakeCaf();
+        const cafWithEnumTrue: CafGlobal = {
+            framework: {
+                ...withEnumTrue.caf.framework,
+                CastReceiverContext: {
+                    getInstance: () => ({
+                        ...withEnumTrue.caf.framework.CastReceiverContext.getInstance(),
+                        getDeviceCapabilities: () => ({
+                            custom_4k_key: true
+                        })
+                    })
+                },
+                system: {
+                    ...withEnumTrue.caf.framework.system,
+                    DeviceCapabilities: { IS_4K_SUPPORTED: 'custom_4k_key' }
+                }
+            }
+        };
+
+        expect(readCaf4kSupport(cafWithEnumTrue)).toBe(true);
+
+        const withDefaultKeyTrue = createFakeCaf();
+        const cafWithDefaultKeyTrue: CafGlobal = {
+            framework: {
+                ...withDefaultKeyTrue.caf.framework,
+                CastReceiverContext: {
+                    getInstance: () => ({
+                        ...withDefaultKeyTrue.caf.framework.CastReceiverContext.getInstance(),
+                        getDeviceCapabilities: () => ({
+                            is_4k_supported: true
+                        })
+                    })
+                }
+            }
+        };
+
+        expect(readCaf4kSupport(cafWithDefaultKeyTrue)).toBe(true);
+
+        const withExplicitFalse = createFakeCaf();
+        const cafWithExplicitFalse: CafGlobal = {
+            ...withExplicitFalse.caf,
+            framework: {
+                ...withExplicitFalse.caf.framework,
+                CastReceiverContext: {
+                    getInstance: () => ({
+                        ...withExplicitFalse.caf.framework.CastReceiverContext.getInstance(),
+                        canDisplayType: () => true,
+                        getDeviceCapabilities: () => ({
+                            is_4k_supported: false
+                        })
+                    })
+                }
+            }
+        };
+
+        Reflect.set(cafWithExplicitFalse, '__platform__', {
+            canDisplayType: (): boolean => true
+        });
+        expect(readCaf4kSupport(cafWithExplicitFalse)).toBe(false);
+
+        const withNonStringEnumKey = createFakeCaf();
+        const cafWithNonStringEnumKey: CafGlobal = {
+            framework: {
+                ...withNonStringEnumKey.caf.framework,
+                CastReceiverContext: {
+                    getInstance: () => ({
+                        ...withNonStringEnumKey.caf.framework.CastReceiverContext.getInstance(),
+                        getDeviceCapabilities: () => ({
+                            is_4k_supported: true
+                        })
+                    })
+                },
+                system: {
+                    ...withNonStringEnumKey.caf.framework.system,
+                    DeviceCapabilities: { IS_4K_SUPPORTED: 42 }
+                }
+            }
+        };
+
+        expect(readCaf4kSupport(cafWithNonStringEnumKey)).toBe(true);
+
+        const withNullCaps = createFakeCaf();
+        const cafWithNullCaps: CafGlobal = {
+            framework: {
+                ...withNullCaps.caf.framework,
+                CastReceiverContext: {
+                    getInstance: () => ({
+                        ...withNullCaps.caf.framework.CastReceiverContext.getInstance(),
+                        getDeviceCapabilities: () => null
+                    })
+                }
+            }
+        };
+
+        expect(readCaf4kSupport(cafWithNullCaps)).toBe(false);
+
+        const withNonBooleanCap = createFakeCaf();
+        const cafWithNonBooleanCap: CafGlobal = {
+            framework: {
+                ...withNonBooleanCap.caf.framework,
+                CastReceiverContext: {
+                    getInstance: () => ({
+                        ...withNonBooleanCap.caf.framework.CastReceiverContext.getInstance(),
+                        getDeviceCapabilities: () => ({
+                            is_4k_supported: 'yes'
+                        })
+                    })
+                }
+            }
+        };
+
+        expect(readCaf4kSupport(cafWithNonBooleanCap)).toBe(false);
+    });
+
+    test('falls back to context.canDisplayType at 3840x2160 only when cast.__platform__.canDisplayType exists', () => {
+        const recorded: unknown[][] = [];
+        const base = createFakeCaf();
+        const makeCastCaf = (
+            canDisplay: (
+                mime: string,
+                codec?: string,
+                width?: number,
+                height?: number
+            ) => boolean,
+            withPlatform: boolean
+        ): CafGlobal => {
+            const caf: CafGlobal = {
+                framework: {
+                    ...base.caf.framework,
+                    CastReceiverContext: {
+                        getInstance: () => ({
+                            ...base.caf.framework.CastReceiverContext.getInstance(),
+                            canDisplayType: canDisplay,
+                            getDeviceCapabilities: () => ({})
+                        })
+                    }
+                }
+            };
+
+            if (withPlatform) {
+                Reflect.set(caf, '__platform__', {
+                    canDisplayType: (): boolean => true
+                });
+            }
+
+            return caf;
+        };
+
+        // Without __platform__.canDisplayType, CAF's non-Cast fallback returns true; must be ignored.
+        expect(readCaf4kSupport(makeCastCaf(() => true, false))).toBe(false);
+
+        // Non-object or null __platform__, or missing platform method, is ignored too.
+        const nullPlatformCaf = makeCastCaf(() => true, false);
+
+        Reflect.set(nullPlatformCaf, '__platform__', null);
+        expect(readCaf4kSupport(nullPlatformCaf)).toBe(false);
+
+        const badPlatformCaf = makeCastCaf(() => true, false);
+
+        Reflect.set(badPlatformCaf, '__platform__', {});
+        expect(readCaf4kSupport(badPlatformCaf)).toBe(false);
+
+        // On real Cast hardware where HEVC 4K is supported (e.g. Chromecast Ultra), returns true.
+        const hevc4k = makeCastCaf((mime, codec, width, height) => {
+            recorded.push([mime, codec, width, height]);
+
+            return (
+                codec === 'hev1.1.6.L150.B0' &&
+                width === 3840 &&
+                height === 2160
+            );
+        }, true);
+
+        expect(readCaf4kSupport(hevc4k)).toBe(true);
+        expect(recorded).toEqual([
+            ['video/mp4', 'avc1.640033', 3840, 2160],
+            ['video/mp4', 'hev1.1.6.L150.B0', 3840, 2160]
+        ]);
+
+        // On 1080p Cast hardware, all 4K queries return false.
+        expect(readCaf4kSupport(makeCastCaf(() => false, true))).toBe(false);
+
+        // Missing context.canDisplayType with __platform__ present returns false.
+        const noContextMethod = createFakeCaf();
+
+        Reflect.set(noContextMethod.caf, '__platform__', {
+            canDisplayType: (): boolean => true
+        });
+        expect(readCaf4kSupport(noContextMethod.caf)).toBe(false);
+
+        // Throwing capability checks return false safely.
+        const throwingCaf: CafGlobal = {
+            framework: {
+                ...base.caf.framework,
+                CastReceiverContext: {
+                    getInstance: () => {
+                        throw new Error('caf unavailable');
+                    }
+                }
+            }
+        };
+
+        expect(readCaf4kSupport(throwingCaf)).toBe(false);
     });
 });

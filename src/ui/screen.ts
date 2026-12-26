@@ -1,9 +1,6 @@
 export interface ScreenRenderer {
-    readonly addRow: (label: string, text: string) => void;
-    readonly clearRows: () => void;
     readonly setHidden: (hidden: boolean) => void;
     readonly setStatus: (text: string) => void;
-    readonly setVersion: (text: string) => void;
 }
 
 /**
@@ -12,7 +9,7 @@ export interface ScreenRenderer {
  * @param id - Element id.
  * @returns The element.
  */
-function requireElement(doc: Document, id: string): HTMLElement {
+export function requireElement(doc: Document, id: string): HTMLElement {
     const element = doc.getElementById(id);
 
     if (element === null) {
@@ -23,44 +20,21 @@ function requireElement(doc: Document, id: string): HTMLElement {
 }
 
 /**
- * Create the renderer for the receiver and probe screens. Text is only ever
- * set through textContent.
+ * Create the renderer for the receiver's screen: the glyph, which is in the
+ * page, and the status line. Text is only ever set through textContent.
  * @param doc - The page document.
  * @returns Frozen ScreenRenderer.
  */
 export function createScreenRenderer(doc: Document): ScreenRenderer {
-    const screen = doc.getElementById('screen');
+    const screen = requireElement(doc, 'screen');
     const status = requireElement(doc, 'status');
-    const rows = requireElement(doc, 'rows');
-    const version = requireElement(doc, 'version');
 
     return Object.freeze({
-        addRow: (label: string, text: string): void => {
-            const row = doc.createElement('li');
-            const labelCell = doc.createElement('span');
-            const textCell = doc.createElement('span');
-
-            row.className = 'row';
-            labelCell.className = 'rowLabel';
-            labelCell.textContent = label;
-            textCell.className = 'rowText';
-            textCell.textContent = text;
-            row.replaceChildren(labelCell, textCell);
-            rows.append(row);
-        },
-        clearRows: (): void => {
-            rows.replaceChildren();
-        },
         setHidden: (hidden: boolean): void => {
-            if (screen !== null) {
-                screen.hidden = hidden;
-            }
+            screen.hidden = hidden;
         },
         setStatus: (text: string): void => {
             status.textContent = text;
-        },
-        setVersion: (text: string): void => {
-            version.textContent = text;
         }
     });
 }

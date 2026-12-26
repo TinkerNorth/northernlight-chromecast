@@ -82,13 +82,24 @@ describe('KeyframeReason', () => {
 });
 
 describe('parseCommand', () => {
-    test.each([
-        'PING',
-        'PROBE',
-        'STOP',
-        'STREAM_STATS',
-        'STREAM_STOP'
-    ] as const)(
+    test('STOP takes the reason failed, and reads any other as none', () => {
+        const stop = (reason: 'failed' | null): unknown => ({
+            command: { reason, requestId: 'r', type: 'STOP' },
+            ok: true
+        });
+
+        expect(
+            parseCommand({ reason: 'failed', requestId: 'r', type: 'STOP' })
+        ).toEqual(stop('failed'));
+
+        for (const reason of [undefined, null, '', 'FAILED', 'tired', 7, {}]) {
+            expect(
+                parseCommand({ reason, requestId: 'r', type: 'STOP' })
+            ).toEqual(stop(null));
+        }
+    });
+
+    test.each(['PING', 'PROBE', 'STREAM_STATS', 'STREAM_STOP'] as const)(
         'accepts %s without a requestId and freezes the output',
         (type) => {
             const result = parseCommand({ type });
@@ -111,7 +122,7 @@ describe('parseCommand', () => {
             ok: true
         });
         expect(parseCommand({ requestId: undefined, type: 'STOP' })).toEqual({
-            command: { requestId: null, type: 'STOP' },
+            command: { reason: null, requestId: null, type: 'STOP' },
             ok: true
         });
     });
@@ -227,6 +238,7 @@ describe('parseCommand', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webrtc-media',
                 overlay: 'off',
@@ -250,6 +262,7 @@ describe('parseCommand', () => {
                 audio: true,
                 audioRender: 'webaudio',
                 dcAudio: true,
+                frameKeepalive: true,
                 hintMs: 0,
                 mode: 'webrtc-media',
                 overlay: 'intro',
@@ -264,6 +277,7 @@ describe('parseCommand', () => {
                 audio: true,
                 audioRender: 'webaudio',
                 dcAudio: true,
+                frameKeepalive: true,
                 hintMs: 0,
                 mode: 'webrtc-media',
                 overlay: 'intro',
@@ -288,6 +302,7 @@ describe('parseCommand', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webrtc-media',
                 overlay: 'off',
@@ -306,6 +321,7 @@ describe('parseCommand', () => {
                 audio: null,
                 audioRender: null,
                 dcAudio: null,
+                frameKeepalive: null,
                 hintMs: null,
                 mode: 'webcodecs-dc',
                 overlay: null,
@@ -320,6 +336,7 @@ describe('parseCommand', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webcodecs-dc',
                 overlay: 'off',
@@ -354,6 +371,7 @@ describe('parseCommand', () => {
                     audio: false,
                     audioRender: 'mstg',
                     dcAudio: false,
+                    frameKeepalive: false,
                     hintMs: null,
                     mode: 'webcodecs-dc',
                     overlay: 'pinned',
@@ -479,6 +497,18 @@ describe('parseCommand', () => {
             error: 'dcAudio must be a boolean',
             ok: false,
             requestId: 'dc1'
+        });
+        expect(
+            parseCommand({
+                frameKeepalive: 1,
+                mode: 'webrtc-media',
+                requestId: 'fk1',
+                type: 'STREAM_START'
+            })
+        ).toEqual({
+            error: 'frameKeepalive must be a boolean',
+            ok: false,
+            requestId: 'fk1'
         });
         expect(
             parseCommand({

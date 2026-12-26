@@ -7,8 +7,9 @@ import type {
     StreamStartCommand,
     StreamSyncDelayCommand
 } from './protocol';
-import { sendError } from './receiverProbeReducer';
+import { cancelProbe, sendError } from './receiverProbeReducer';
 import {
+    armLeaveTimer,
     clearTimer,
     reduction,
     STREAM_STALL_FAIL_AFTER_MS,
@@ -25,19 +26,20 @@ const NOT_OWNER = 'stream is owned by another sender';
 
 const STOP_STREAM_EFFECTS: readonly ReceiverEffect[] = Object.freeze([
     { type: 'StopOverlay' },
-    clearTimer('start'),
     clearTimer('stall'),
+    clearTimer('start'),
     { type: 'StopStream' }
 ]);
 
 /**
- * Build the refusal for a stream command from a sender other than the owner.
+ * Build the refusal for a command from a sender other than the owner of the
+ * current stream.
  * @param state - Current state.
  * @param senderId - Requesting sender id.
  * @param requestId - Correlation id of the command.
  * @returns The refusal, or null when the sender may act.
  */
-function refuseNonOwner(
+export function refuseNonOwner(
     state: ReceiverState,
     senderId: string,
     requestId: string | null
@@ -90,16 +92,14 @@ function requireSession(
 
 /**
  * End the current stream, if any: every stream generation is retired, the
- * engine is stopped and the stream timers and HUD are cleared.
+ * engine is stopped and its timers and HUD are cleared.
  * @param state - Current state.
  * @param streamFailure - Why the stream failed, or null for a clean end.
- * @param after - Effects to run after the teardown.
  * @returns Reduction.
  */
 export function endStream(
     state: ReceiverState,
-    streamFailure: StreamFailure | null,
-    after: readonly ReceiverEffect[] = []
+    streamFailure: StreamFailure | null
 ): Reduction {
     return reduction(
         withState(state, {
@@ -107,12 +107,13 @@ export function endStream(
             session: null,
             streamFailure
         }),
-        [...STOP_STREAM_EFFECTS, ...after]
+        STOP_STREAM_EFFECTS
     );
 }
 
 /**
- * End the current stream as failed.
+ * End the current stream as failed: the TV says why, and the receiver closes
+ * after the grace period, whoever is connected.
  * @param state - Current state.
  * @param session - The failing session.
  * @param reason - Machine-readable failure reason.
@@ -120,23 +121,30 @@ export function endStream(
  * @param after - Effects to run after the teardown.
  * @returns Reduction.
  */
-function failStream(
+export function failStream(
     state: ReceiverState,
     session: StreamSessionState,
     reason: StreamFailureReason,
     message: string | null = null,
     after: readonly ReceiverEffect[] = []
 ): Reduction {
-    return endStream(
+    const ended = endStream(
         state,
-        Object.freeze({ message, reason, sessionId: session.sessionId }),
-        after
+        Object.freeze({ message, reason, sessionId: session.sessionId })
     );
+
+    return reduction(ended.state, [
+        ...ended.effects,
+        armLeaveTimer(),
+        ...after
+    ]);
 }
 
 /**
- * Handle STREAM_START: refuse a second sender, otherwise open a new
- * generation-scoped session owned by the sender and bound its start.
+ * Handle STREAM_START: refuse a second sender; otherwise open a new
+ * generation-scoped session owned by the sender, cancel a probe and forget a
+ * pending close. A start that takes the place of one still waiting for its
+ * picture does not move the bound, so the TV never waits longer than that.
  * @param state - Current state.
  * @param senderId - Requesting sender id.
  * @param command - STREAM_START command.
@@ -156,8 +164,26 @@ export function reduceStreamStart(
     const generation = state.generation + 1;
     const sessionId = `s-${String(generation)}`;
 
+    const probe = cancelProbe(state);
+    const effects: ReceiverEffect[] = [
+        ...probe.effects,
+        { type: 'StopOverlay' },
+        clearTimer('stall'),
+        clearTimer('leave'),
+        { command, generation, senderId, sessionId, type: 'StartStream' }
+    ];
+
+    if (state.session?.stage !== 'starting') {
+        effects.push({
+            delayMs: STREAM_START_TIMEOUT_MS,
+            event: { type: 'StreamStartTimedOut' },
+            timer: 'start',
+            type: 'ArmTimer'
+        });
+    }
+
     return reduction(
-        withState(state, {
+        withState(probe.state, {
             generation,
             session: Object.freeze({
                 generation,
@@ -169,17 +195,7 @@ export function reduceStreamStart(
             }),
             streamFailure: null
         }),
-        [
-            { type: 'StopOverlay' },
-            clearTimer('stall'),
-            { command, generation, senderId, sessionId, type: 'StartStream' },
-            {
-                delayMs: STREAM_START_TIMEOUT_MS,
-                event: { generation, type: 'StreamStartTimedOut' },
-                timer: 'start',
-                type: 'ArmTimer'
-            }
-        ]
+        effects
     );
 }
 
@@ -278,25 +294,6 @@ export function reduceStreamSyncDelay(
 }
 
 /**
- * Handle STREAM_STOP: end the stream cleanly, forget any failure notice and
- * answer with the resulting STATUS.
- * @param state - Current state.
- * @param senderId - Requesting sender id.
- * @param requestId - Correlation id of the request.
- * @returns Reduction.
- */
-export function reduceStreamStop(
-    state: ReceiverState,
-    senderId: string,
-    requestId: string | null
-): Reduction {
-    return (
-        refuseNonOwner(state, senderId, requestId) ??
-        endStream(state, null, [{ requestId, senderId, type: 'ReplyStatus' }])
-    );
-}
-
-/**
  * Return the session a generation-stamped stream event belongs to.
  * @param state - Current state.
  * @param generation - Generation the event was stamped with.
@@ -389,7 +386,8 @@ export function reduceStreamRendering(
 
 /**
  * Handle a session health change. A stall is bounded by a timer and ends when
- * the link shows life again; a failed connection or decoder ends the stream.
+ * the link shows life again; a failed connection or decoder, or a
+ * codec this device cannot play, ends the stream.
  * A stream that has not rendered yet is bounded by its start timer instead.
  * @param state - Current state.
  * @param generation - Generation of the reporting session.
@@ -407,7 +405,7 @@ export function reduceStreamHealth(
         return reduction(state);
     }
 
-    if (health === 'connection-failed' || health === 'decoder-failed') {
+    if (health !== 'live' && health !== 'stalled') {
         return failStream(state, session, health);
     }
 
@@ -432,25 +430,31 @@ export function reduceStreamHealth(
 }
 
 /**
- * Handle an elapsed stream bound: a stream still starting, or still stalled,
- * when its timer fires is ended with the matching reason.
+ * Handle an elapsed start bound: a stream that still shows no picture ends.
  * @param state - Current state.
- * @param generation - Generation the timer was armed for.
- * @param stage - Stage the timer bounds.
- * @param reason - Failure reason when the bound is exceeded.
  * @returns Reduction.
  */
-export function reduceStreamTimedOut(
+export function reduceStreamStartTimedOut(state: ReceiverState): Reduction {
+    const { session } = state;
+
+    return session?.stage === 'starting'
+        ? failStream(state, session, 'start-timeout')
+        : reduction(state);
+}
+
+/**
+ * Handle an elapsed stall bound: a stream still stalled ends.
+ * @param state - Current state.
+ * @param generation - Generation the timer was armed for.
+ * @returns Reduction.
+ */
+export function reduceStreamStallTimedOut(
     state: ReceiverState,
-    generation: number,
-    stage: 'stalled' | 'starting',
-    reason: 'stall-timeout' | 'start-timeout'
+    generation: number
 ): Reduction {
     const session = currentSession(state, generation);
 
-    if (session?.stage !== stage) {
-        return reduction(state);
-    }
-
-    return failStream(state, session, reason);
+    return session?.stage === 'stalled'
+        ? failStream(state, session, 'stall-timeout')
+        : reduction(state);
 }

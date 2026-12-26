@@ -40,11 +40,7 @@ export function createStreamEngine(
 
         active = null;
 
-        if (current !== null) {
-            current.stop();
-        } else {
-            stage.clear();
-        }
+        current?.stop();
     };
 
     return Object.freeze({

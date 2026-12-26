@@ -28,6 +28,7 @@ describe('startWebRtcMediaSession', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webrtc-media',
                 onHealth: () => undefined,
@@ -52,6 +53,7 @@ describe('startWebRtcMediaSession', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webrtc-media',
                 onHealth: () => undefined,
@@ -78,6 +80,7 @@ describe('startWebRtcMediaSession', () => {
             audio: true,
             audioRender: 'auto',
             dcAudio: false,
+            frameKeepalive: false,
             hintMs: 10,
             mode: 'webrtc-media',
             onHealth: () => undefined,
@@ -179,6 +182,8 @@ describe('startWebRtcMediaSession', () => {
             { jitterBufferTarget: null, playoutDelayHint: null }
         );
 
+        expect(renderingCalls).toBe(0);
+        stage.emitFirstPicture();
         expect(renderingCalls).toBe(1);
         expect(stage.playCalls()).toBe(4);
 
@@ -379,7 +384,7 @@ describe('startWebRtcMediaSession', () => {
         started.session.setSyncDelay(50);
         expect(trackStopped).toBe(2);
         expect(pc?.closed()).toBe(true);
-        expect(stage.clearCalls()).toBe(1);
+        expect(stage.surfaceUnmounts()).toBe(1);
 
         const afterStop = await started.session.getMetrics();
 
@@ -404,6 +409,7 @@ describe('startWebRtcMediaSession', () => {
                 audio: true,
                 audioRender: 'webaudio',
                 dcAudio: true,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webrtc-media',
                 onHealth: () => undefined,
@@ -419,7 +425,7 @@ describe('startWebRtcMediaSession', () => {
         ).rejects.toThrow('too many channels');
         expect(env.pcs[0]?.closed()).toBe(true);
         expect(env.audioContexts[0]?.closeCalls()).toBe(1);
-        expect(stage.clearCalls()).toBe(1);
+        expect(stage.surfaceUnmounts()).toBe(1);
     });
 
     test('cleans up on offer failure, handles no-rVFC devices and guards post-stop callbacks', async () => {
@@ -433,6 +439,7 @@ describe('startWebRtcMediaSession', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webrtc-media',
                 onHealth: () => undefined,
@@ -446,7 +453,7 @@ describe('startWebRtcMediaSession', () => {
                 videoSyncDelayMs: 0
             })
         ).rejects.toThrow('offer failed');
-        expect(failStage.clearCalls()).toBe(1);
+        expect(failStage.surfaceUnmounts()).toBe(1);
 
         const env = createFakeStreamEnv();
         const stage = createFakeStage({ hasRvfc: true });
@@ -454,6 +461,7 @@ describe('startWebRtcMediaSession', () => {
             audio: false,
             audioRender: 'auto',
             dcAudio: false,
+            frameKeepalive: false,
             hintMs: null,
             mode: 'webrtc-media',
             onHealth: () => undefined,
@@ -531,6 +539,7 @@ describe('startWebRtcMediaSession', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webrtc-media',
                 onHealth: () => undefined,
@@ -561,6 +570,42 @@ describe('startWebRtcMediaSession', () => {
         savedOnDc?.({ channel: createFakeDataChannel('meta') });
     });
 
+    test('pings over one remote meta channel and ignores every further one', async () => {
+        const env = createFakeStreamEnv();
+
+        await startWebRtcMediaSession(env.scope, createFakeStage().port, {
+            audio: false,
+            audioRender: 'auto',
+            dcAudio: false,
+            frameKeepalive: false,
+            hintMs: null,
+            mode: 'webrtc-media',
+            onHealth: () => undefined,
+            onIceCandidate: () => undefined,
+            onKeyframeRequest: () => undefined,
+            onRendering: () => undefined,
+            present: 'immediate',
+            render: 'video',
+            sessionId: 's-meta',
+            unorderedVideo: false,
+            videoSyncDelayMs: 0
+        });
+
+        const remotes = [0, 1, 2].map(() => createFakeDataChannel('meta'));
+
+        for (const channel of remotes) {
+            env.pcs[0]?.ondatachannel?.({ channel });
+            channel.emitOpen();
+        }
+
+        env.fireTimeouts();
+        env.fireIntervals();
+        expect(remotes[0]?.sent.length).toBeGreaterThan(0);
+        expect(remotes[1]?.sent).toEqual([]);
+        expect(remotes[2]?.sent).toEqual([]);
+        expect(remotes[2]?.onmessage).toBeNull();
+    });
+
     test('supports hybrid dcAudio mode with unordered DHWA audio DataChannel, muted video and AudioDecoder fallback', async () => {
         const env = createFakeStreamEnv();
         const stage = createFakeStage();
@@ -579,6 +624,7 @@ describe('startWebRtcMediaSession', () => {
             audio: true,
             audioRender: 'auto',
             dcAudio: true,
+            frameKeepalive: false,
             hintMs: 0,
             mode: 'webrtc-media',
             onHealth: () => undefined,
@@ -669,6 +715,7 @@ describe('startWebRtcMediaSession', () => {
                 audio: true,
                 audioRender: 'auto',
                 dcAudio: true,
+                frameKeepalive: false,
                 hintMs: 0,
                 mode: 'webrtc-media',
                 onHealth: () => undefined,
@@ -707,5 +754,120 @@ describe('startWebRtcMediaSession', () => {
             audioRender: null
         });
         degraded.session.stop();
+    });
+
+    test('reports start-failed or unsupported when video.play() rejects, and ignores rejections after stop', async () => {
+        const autoplayReports: string[] = [];
+        const autoplayEnv = createFakeStreamEnv();
+        const autoplayStage = createFakeStage({
+            play: async () =>
+                Promise.reject(
+                    Object.assign(new Error('autoplay blocked'), {
+                        name: 'NotAllowedError'
+                    })
+                )
+        });
+
+        await startWebRtcMediaSession(autoplayEnv.scope, autoplayStage.port, {
+            audio: true,
+            audioRender: 'auto',
+            dcAudio: false,
+            frameKeepalive: false,
+            hintMs: null,
+            mode: 'webrtc-media',
+            onHealth: (health) => {
+                autoplayReports.push(health);
+            },
+            onIceCandidate: () => undefined,
+            onKeyframeRequest: () => undefined,
+            onRendering: () => undefined,
+            present: 'immediate',
+            render: 'video',
+            sessionId: 's-play-fail',
+            unorderedVideo: false,
+            videoSyncDelayMs: 0
+        });
+        autoplayEnv.pcs[0]?.emitTrack({ kind: 'video' });
+        await flush();
+        expect(autoplayReports).toEqual(['start-failed']);
+
+        const unsupportedReports: string[] = [];
+        const unsupportedEnv = createFakeStreamEnv();
+        const unsupportedStage = createFakeStage({
+            play: async () =>
+                Promise.reject(
+                    Object.assign(new Error('format unsupported'), {
+                        name: 'NotSupportedError'
+                    })
+                )
+        });
+
+        await startWebRtcMediaSession(
+            unsupportedEnv.scope,
+            unsupportedStage.port,
+            {
+                audio: false,
+                audioRender: 'auto',
+                dcAudio: false,
+                frameKeepalive: false,
+                hintMs: null,
+                mode: 'webrtc-media',
+                onHealth: (health) => {
+                    unsupportedReports.push(health);
+                },
+                onIceCandidate: () => undefined,
+                onKeyframeRequest: () => undefined,
+                onRendering: () => undefined,
+                present: 'immediate',
+                render: 'video',
+                sessionId: 's-play-unsup',
+                unorderedVideo: false,
+                videoSyncDelayMs: 0
+            }
+        );
+        unsupportedEnv.pcs[0]?.emitTrack({ kind: 'video' });
+        await flush();
+        expect(unsupportedReports).toEqual(['unsupported']);
+
+        const rejectHolder: { reject: ((reason: unknown) => void) | null } = {
+            reject: null
+        };
+        const stoppedReports: string[] = [];
+        const stoppedEnv = createFakeStreamEnv();
+        const stoppedStage = createFakeStage({
+            play: async () =>
+                new Promise<void>((_resolve, reject) => {
+                    rejectHolder.reject = reject;
+                })
+        });
+        const stopped = await startWebRtcMediaSession(
+            stoppedEnv.scope,
+            stoppedStage.port,
+            {
+                audio: false,
+                audioRender: 'auto',
+                dcAudio: false,
+                frameKeepalive: false,
+                hintMs: null,
+                mode: 'webrtc-media',
+                onHealth: (health) => {
+                    stoppedReports.push(health);
+                },
+                onIceCandidate: () => undefined,
+                onKeyframeRequest: () => undefined,
+                onRendering: () => undefined,
+                present: 'immediate',
+                render: 'video',
+                sessionId: 's-play-stop',
+                unorderedVideo: false,
+                videoSyncDelayMs: 0
+            }
+        );
+
+        stoppedEnv.pcs[0]?.emitTrack({ kind: 'video' });
+        stopped.session.stop();
+        rejectHolder.reject?.(new Error('late reject after stop'));
+        await flush();
+        expect(stoppedReports).toEqual([]);
     });
 });

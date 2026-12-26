@@ -3,15 +3,20 @@ import { createLazyProbeRunner } from './app/lazyProbeRunner';
 import { createLazyStreamEngine } from './app/lazyStreamEngine';
 import { createLazyStreamHud } from './app/lazyStreamHud';
 import { createReceiver, type ProbeRunner } from './app/receiver';
+import { showScreen } from './app/receiverProjection';
 import type { StreamHudPort } from './app/streamHud';
-import { createCafRuntime } from './cast/cafRuntime';
+import { createCafRuntime, readCaf4kSupport } from './cast/cafRuntime';
+import './css/dish-tokens.css';
 import './css/screen.css';
-import { describeError } from './domain/report';
+import { measureDisplay } from './domain/display';
+import { deriveBootFailureView } from './domain/receiverView';
+import { chooseScreenWords } from './domain/words';
 import { createDomStreamStage, requireStreamStage } from './stream/stage';
 import type { StreamEnginePort, StreamStagePort } from './stream/types';
 import { createScreenRenderer } from './ui/screen';
 
 const renderer = createScreenRenderer(document);
+const words = chooseScreenWords(window.navigator.languages);
 const timers = {
     clear: (id: number): void => {
         window.clearTimeout(id);
@@ -66,7 +71,7 @@ async function loadStreamHud(
     });
 }
 
-renderer.setVersion(`Dish Cast receiver ${version}`);
+document.documentElement.lang = words.lang;
 
 try {
     if (typeof cast === 'undefined') {
@@ -77,18 +82,19 @@ try {
         document,
         requireStreamStage(document)
     );
-    const streamEngine = createLazyStreamEngine(
-        async () => loadStreamEngine(streamStage),
-        streamStage
+    const streamEngine = createLazyStreamEngine(async () =>
+        loadStreamEngine(streamStage)
     );
     const receiver = createReceiver({
         castRuntime: createCafRuntime(cast),
+        display: measureDisplay(window, readCaf4kSupport(cast)),
         hud: createLazyStreamHud(async () => loadStreamHud(streamEngine)),
         renderer,
         runProbe: createLazyProbeRunner(loadProbeRunner),
         streamEngine,
         timers,
-        version
+        version,
+        words
     });
 
     receiver.start();
@@ -100,5 +106,8 @@ try {
         { once: true }
     );
 } catch (error) {
-    renderer.setStatus(`Receiver failed to start: ${describeError(error)}`);
+    showScreen(renderer, null, deriveBootFailureView(words));
+
+    // The TV says one line; the remote inspector's console gets the error.
+    throw error;
 }

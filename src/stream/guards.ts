@@ -43,6 +43,7 @@ const WEBGL2_METHODS = Object.freeze([
     'getShaderInfoLog',
     'getShaderParameter',
     'getUniformLocation',
+    'isContextLost',
     'linkProgram',
     'shaderSource',
     'texImage2D',

@@ -67,6 +67,43 @@ describe('createPeerIceControl', () => {
         expect(pc.addedIce).toEqual([]);
     });
 
+    test('a queued candidate the browser refuses does not take the ones after it along', async () => {
+        const pc = createFakePeerConnection();
+        const taken: (string | undefined)[] = [];
+        const control = createPeerIceControl(
+            {
+                ...pc,
+                addIceCandidate: async (candidate): Promise<void> => {
+                    if (candidate?.candidate === 'candidate:bad') {
+                        return Promise.reject(new Error('bad candidate'));
+                    }
+
+                    taken.push(candidate?.candidate);
+
+                    return Promise.resolve();
+                }
+            },
+            's-1',
+            () => undefined,
+            () => false
+        );
+
+        for (const candidate of [
+            'candidate:1',
+            'candidate:bad',
+            'candidate:2'
+        ]) {
+            await control.addIceCandidate({
+                candidate,
+                sdpMid: '0',
+                sdpMLineIndex: 0
+            });
+        }
+
+        await expect(control.applyAnswer('v=0')).resolves.toBeUndefined();
+        expect(taken).toEqual(['candidate:1', 'candidate:2']);
+    });
+
     test('queues remote ICE candidates before answer, caps queue at 128, drains on answer and checks offer SDP', async () => {
         const pc = createFakePeerConnection();
         const stopped = false;

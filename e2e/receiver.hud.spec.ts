@@ -12,7 +12,8 @@ import { DISH_NAMESPACE } from '../src/domain/protocol';
 import {
     openReceiver,
     sentMessages,
-    useReceiverServer
+    useReceiverServer,
+    expectClosed
 } from './receiver.helpers';
 
 useReceiverServer();
@@ -261,7 +262,6 @@ test('shows intro overlay HUD on render, fades and auto-hides cleanly with zero 
         });
     }, DISH_NAMESPACE);
 
-    await expect(page.locator('#screen')).toBeVisible();
-    await expect(page.locator('#streamStage')).toBeHidden();
+    await expectClosed(page);
     guards.assertClean();
 });

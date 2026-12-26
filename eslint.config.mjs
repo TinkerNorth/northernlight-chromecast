@@ -93,6 +93,13 @@ const LAYER_ZONES = [
     }
 ];
 
+const NO_TOOLS_ZONE = {
+    from: './tools',
+    message:
+        'Development tools must stay out of the shipped bundle: src may not import tools/.',
+    target: './src'
+};
+
 const MODULE_BANNED_GLOBALS = [
     'atob',
     'btoa',
@@ -379,9 +386,24 @@ export default [
                 'error',
                 {
                     basePath: import.meta.dirname,
-                    zones: LAYER_ZONES
+                    zones: [...LAYER_ZONES, NO_TOOLS_ZONE]
                 }
             ]
+        }
+    },
+    {
+        files: ['tools/**/*.ts'],
+        ignores: ['**/__tests__/**'],
+        rules: {
+            complexity: ['error', 15],
+            'max-depth': ['error', 4],
+            'max-lines': ['error', { max: 700, ...SIZE_CAP_SKIPS }],
+            'max-lines-per-function': [
+                'error',
+                { max: 100, ...SIZE_CAP_SKIPS }
+            ],
+            'max-nested-callbacks': ['error', 3],
+            'max-params': ['error', 6]
         }
     },
     {
@@ -407,6 +429,7 @@ export default [
                     basePath: import.meta.dirname,
                     zones: [
                         ...LAYER_ZONES,
+                        NO_TOOLS_ZONE,
                         {
                             from: './src/test',
                             message:
@@ -431,7 +454,12 @@ export default [
         }
     },
     {
-        files: ['src/**/__tests__/**/*.ts', 'src/test/**/*.ts', 'e2e/**/*.ts'],
+        files: [
+            'src/**/__tests__/**/*.ts',
+            'src/test/**/*.ts',
+            'e2e/**/*.ts',
+            'tools/**/__tests__/**/*.ts'
+        ],
         rules: {
             'max-depth': ['error', 4],
             'max-lines': ['error', { max: 2500, ...SIZE_CAP_SKIPS }],

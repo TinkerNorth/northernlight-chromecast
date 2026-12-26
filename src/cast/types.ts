@@ -28,6 +28,14 @@ export interface CafContextLike {
         type: CafEventType,
         listener: (event: object) => void
     ) => void;
+    readonly canDisplayType?: (
+        mimeType: string,
+        codecs?: string,
+        width?: number,
+        height?: number,
+        framerate?: number
+    ) => boolean;
+    readonly getDeviceCapabilities?: () => object | null | undefined;
     readonly getSenders: () => readonly CafSenderLike[];
     readonly removeCustomMessageListener: (
         namespace: string,
@@ -54,6 +62,7 @@ export interface CafGlobal {
         };
         readonly CastReceiverOptions: new () => CafReceiverOptionsLike;
         readonly system: {
+            readonly DeviceCapabilities?: object;
             readonly DisconnectReason: {
                 readonly REQUESTED_BY_SENDER: string;
             };

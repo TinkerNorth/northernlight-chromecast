@@ -2,13 +2,16 @@
     "extends": "./tsconfig.base.json",
     "compilerOptions": {
         "lib": ["DOM", "DOM.Iterable", "ES2021"],
-        "types": ["@types/chromecast-caf-receiver", "node", "vite/client"]
+        "types": ["@types/chromecast-caf-receiver", "node", "vite/client"],
+        "allowImportingTsExtensions": true
     },
     "include": [
         "src",
         "e2e",
+        "tools",
         "vite.config.ts",
         "vitest.config.ts",
+        "vitest.tools.config.ts",
         "playwright.config.ts"
     ]
 }

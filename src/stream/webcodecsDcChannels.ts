@@ -5,11 +5,14 @@ import {
     encodeClockPacket
 } from '../domain/dhpp';
 import { decodeDhwaPacket } from '../domain/dhwa';
-import { decodeDhwcChunk } from '../domain/dhwc';
-import { expectDefined } from '../domain/report';
+import { decodeDhwcChunk, type DhwcFrame } from '../domain/dhwc';
+import { serialDistance } from '../domain/serialNumber';
 import { toBinaryBytes } from './guards';
-import { requestKeyframe, type DcContext } from './webcodecsDcContext';
+import { takeRemoteChannels } from './peerControl';
+import { FRAME_CHECK_INTERVAL_MS } from './sessionHealth';
+import { breakChain, sendOwedKeyframeRequest } from './webcodecsDcChain';
 import { onCompleteFrame } from './webcodecsDcConfig';
+import { FRAME_WANTED_MS, type DcContext } from './webcodecsDcContext';
 import type { StreamDataChannelLike, StreamPeerConnectionLike } from './types';
 
 const CLOCK_BURST_COUNT = 16;
@@ -17,32 +20,50 @@ const CLOCK_BURST_INTERVAL_MS = 25;
 const CLOCK_REFRESH_INTERVAL_MS = 1000;
 
 /**
- * Request a keyframe for the most recent frame the reassembler gave up on.
+ * Break the chain for what the reassembler gave up, then hand on the frames
+ * that only waited for it.
  * @param ctx - Session context.
+ * @param complete - The frame the last chunk completed, if any.
  * @param nowMs - Current client time.
  */
-function flushReassemblerDrops(ctx: DcContext, nowMs: number): void {
+function settleReassembly(
+    ctx: DcContext,
+    complete: DhwcFrame | null,
+    nowMs: number
+): void {
     const dropped = ctx.reassembler.drainDrops();
 
-    if (dropped.length === 0) {
-        return;
+    if (dropped.length > 0) {
+        // They are in the order in which they began to come, not in their own.
+        const latest = dropped.reduce((newest, drop) =>
+            serialDistance(newest.frameId, drop.frameId) > 0 ? drop : newest
+        );
+
+        breakChain(ctx, latest.reason, latest.frameId, nowMs);
     }
 
-    const latest = expectDefined(dropped[dropped.length - 1], 'dropped frame');
-
-    requestKeyframe(ctx, latest.reason, latest.frameId, nowMs);
+    for (
+        let frame = complete ?? ctx.reassembler.takeNext();
+        frame !== null;
+        frame = ctx.reassembler.takeNext()
+    ) {
+        onCompleteFrame(ctx, frame, nowMs);
+    }
 }
 
 /**
- * Periodic sweep expiring stale partial frames and requesting a keyframe.
+ * Give up on frames that are too old, and send a request for a keyframe that
+ * the limit held back.
  * @param ctx - Session context.
  */
-export function sweepExpiredFrames(ctx: DcContext): void {
+export function sweepVideo(ctx: DcContext): void {
     const nowMs = ctx.scope.performance.now();
 
     if (ctx.reassembler.pruneExpired(nowMs) > 0) {
-        flushReassemblerDrops(ctx, nowMs);
+        settleReassembly(ctx, null, nowMs);
     }
+
+    sendOwedKeyframeRequest(ctx, nowMs);
 }
 
 /**
@@ -73,28 +94,52 @@ function sendClockPing(ctx: DcContext, channel: StreamDataChannelLike): void {
 }
 
 /**
- * Feed the liveness check from the steady clock tick: the frames decoded so
- * far and the pings the sender has answered. Both counters already exist, so
- * the frame path does nothing for it. Only an open clock channel can tell
- * that the sender went quiet.
+ * Feed the liveness check: the frames drawn so far and the pings the sender
+ * has answered, of which only an open clock channel can tell. A pong excuses a
+ * missing picture only while none is due. One is due when the sender promised
+ * frames, when a keyframe is owed, and when frames came since the last check:
+ * a decoder or a renderer that makes no picture of them is a stall. It reads
+ * what already exists, away from the frame path.
  * @param ctx - Session context.
- * @param channel - Clock DataChannel.
  */
-function observeLink(ctx: DcContext, channel: StreamDataChannelLike): void {
-    if (ctx.state.stopped || channel.readyState !== 'open') {
-        return;
-    }
+function observeLink(ctx: DcContext): void {
+    const { state } = ctx;
+    const isFrameDue =
+        ctx.request.frameKeepalive ||
+        state.owedReason !== null ||
+        state.lastFrameId !== state.observedFrameId;
+    const hearsPongs = [...ctx.channels].some(
+        ({ label, readyState }) => label === 'clock' && readyState === 'open'
+    );
 
-    ctx.health.observeLiveness(
-        ctx.state.framesDecoded,
-        ctx.clockSync.totalSamples(),
-        ctx.scope.performance.now()
+    state.observedFrameId = state.lastFrameId;
+
+    // The first picture has a bound of its own.
+    if (state.rendered || !isFrameDue) {
+        ctx.health.observeLiveness(
+            ctx.renderer.drawnCount(),
+            hearsPongs ? ctx.clockSync.totalSamples() : Number.NaN,
+            ctx.scope.performance.now(),
+            isFrameDue
+        );
+    }
+}
+
+/**
+ * Check twice a second that the link is alive, whether or not pings are
+ * answered: a chain that nobody mends shows without them.
+ * @param ctx - Session context.
+ */
+export function startLinkCheck(ctx: DcContext): void {
+    ctx.intervals.push(
+        ctx.scope.setInterval(() => {
+            observeLink(ctx);
+        }, FRAME_CHECK_INTERVAL_MS)
     );
 }
 
 /**
- * Start the initial fast ping burst plus the steady refresh ping interval,
- * which also runs the liveness check.
+ * Start the initial fast ping burst plus the steady refresh ping interval.
  * @param ctx - Session context.
  * @param channel - Open clock DataChannel.
  */
@@ -117,7 +162,6 @@ function startClockPings(ctx: DcContext, channel: StreamDataChannelLike): void {
     ctx.intervals.push(
         ctx.scope.setInterval(() => {
             sendClockPing(ctx, channel);
-            observeLink(ctx, channel);
         }, CLOCK_REFRESH_INTERVAL_MS)
     );
 }
@@ -136,8 +180,13 @@ function trackChannel(ctx: DcContext, channel: StreamDataChannelLike): void {
  * Handle one DHWC video message: decode, reassemble and dispatch.
  * @param ctx - Session context.
  * @param data - Raw DataChannel payload.
+ * @param isReliable - Whether its channel delivers everything in order.
  */
-function handleVideoMessage(ctx: DcContext, data: unknown): void {
+function handleVideoMessage(
+    ctx: DcContext,
+    data: unknown,
+    isReliable: boolean
+): void {
     if (ctx.state.stopped) {
         return;
     }
@@ -150,13 +199,9 @@ function handleVideoMessage(ctx: DcContext, data: unknown): void {
         return;
     }
 
-    const complete = ctx.reassembler.push(chunk, arrivalMs);
+    const complete = ctx.reassembler.push(chunk, arrivalMs, isReliable);
 
-    flushReassemblerDrops(ctx, arrivalMs);
-
-    if (complete !== null) {
-        onCompleteFrame(ctx, complete, arrivalMs);
-    }
+    settleReassembly(ctx, complete, arrivalMs);
 }
 
 /**
@@ -212,9 +257,14 @@ function attachVideoChannel(
     ctx: DcContext,
     channel: StreamDataChannelLike
 ): void {
+    const isReliable =
+        channel.ordered !== false &&
+        (channel.maxRetransmits ?? null) === null &&
+        (channel.maxPacketLifeTime ?? null) === null;
+
     trackChannel(ctx, channel);
     channel.onmessage = (event): void => {
-        handleVideoMessage(ctx, event.data);
+        handleVideoMessage(ctx, event.data, isReliable);
     };
 }
 
@@ -257,30 +307,8 @@ function attachAudioChannel(
 }
 
 /**
- * Attach a DataChannel announced by the remote peer, by label.
- * @param ctx - Session context.
- * @param channel - Remote DataChannel.
- */
-function attachRemoteChannel(
-    ctx: DcContext,
-    channel: StreamDataChannelLike
-): void {
-    if (ctx.state.stopped) {
-        return;
-    }
-
-    if (channel.label === 'video' || channel.label === 'video-u') {
-        attachVideoChannel(ctx, channel);
-    } else if (channel.label === 'clock') {
-        attachClockChannel(ctx, channel);
-    } else if (channel.label === 'audio' && ctx.request.audio) {
-        attachAudioChannel(ctx, channel);
-    }
-}
-
-/**
  * Create the local 'video', optional 'video-u', 'clock' and optional 'audio'
- * DataChannels and accept matching remote channels.
+ * DataChannels and take one remote channel of each kind.
  * @param ctx - Session context.
  * @param pc - Session RTCPeerConnection.
  */
@@ -288,31 +316,40 @@ export function openDcChannels(
     ctx: DcContext,
     pc: StreamPeerConnectionLike
 ): void {
-    attachVideoChannel(ctx, pc.createDataChannel('video', { ordered: true }));
+    const attachVideo = (channel: StreamDataChannelLike): void => {
+        attachVideoChannel(ctx, channel);
+    };
+    const attachClock = (channel: StreamDataChannelLike): void => {
+        attachClockChannel(ctx, channel);
+    };
+    const attachAudio = (channel: StreamDataChannelLike): void => {
+        attachAudioChannel(ctx, channel);
+    };
+    const remote = new Map([
+        ['video', attachVideo],
+        ['video-u', attachVideo],
+        ['clock', attachClock]
+    ]);
+    const unordered = { maxRetransmits: 0, ordered: false };
 
+    attachVideo(pc.createDataChannel('video', { ordered: true }));
+
+    // In order: a delta is decoded after the one before it in any case.
     if (ctx.request.unorderedVideo) {
-        attachVideoChannel(
-            ctx,
+        attachVideo(
             pc.createDataChannel('video-u', {
-                maxRetransmits: 0,
-                ordered: false
+                maxPacketLifeTime: FRAME_WANTED_MS,
+                ordered: true
             })
         );
     }
 
-    attachClockChannel(
-        ctx,
-        pc.createDataChannel('clock', { maxRetransmits: 0, ordered: false })
-    );
+    attachClock(pc.createDataChannel('clock', unordered));
 
     if (ctx.request.audio) {
-        attachAudioChannel(
-            ctx,
-            pc.createDataChannel('audio', { maxRetransmits: 0, ordered: false })
-        );
+        attachAudio(pc.createDataChannel('audio', unordered));
+        remote.set('audio', attachAudio);
     }
 
-    pc.ondatachannel = (event): void => {
-        attachRemoteChannel(ctx, event.channel);
-    };
+    takeRemoteChannels(pc, ctx.state, remote);
 }

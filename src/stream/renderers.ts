@@ -15,11 +15,15 @@ import {
     unsupportedError
 } from './guards';
 import type {
+    StreamCanvasHandle,
     StreamFrameRenderer,
+    StreamGpuDeviceLike,
+    StreamGpuLike,
     StreamMstgWriterLike,
     StreamScope,
     StreamStagePort,
     StreamVideoFrameLike,
+    StreamVideoHandle,
     StreamWebGl2ContextLike,
     VideoPlaybackQualityLike
 } from './types';
@@ -154,34 +158,51 @@ function configureWebGl2Texture(
 }
 
 /**
- * Create a desynchronized 2D canvas VideoFrame renderer.
+ * Build a renderer on a fresh canvas, taking the canvas down when it cannot
+ * be built: nothing else would.
  * @param stage - Stage container port.
- * @param webgpuAdapter - Probed WebGPU adapter metadata.
- * @returns Frozen StreamFrameRenderer.
+ * @param build - Builds the renderer.
+ * @returns The renderer.
  */
-function create2dRenderer(
+function onCanvas(
     stage: StreamStagePort,
-    webgpuAdapter: WebGpuAdapterInfo | null
+    build: (canvas: StreamCanvasHandle) => StreamFrameRenderer
 ): StreamFrameRenderer {
     const canvas = stage.mountCanvas();
+
+    try {
+        return build(canvas);
+    } catch (error) {
+        canvas.unmount();
+        throw error;
+    }
+}
+
+/**
+ * Create a desynchronized 2D canvas VideoFrame renderer.
+ * @param canvas - Mounted canvas.
+ * @returns Frozen StreamFrameRenderer.
+ */
+function create2dRenderer(canvas: StreamCanvasHandle): StreamFrameRenderer {
     const rawContext = canvas.getContext('2d', {
         alpha: false,
         desynchronized: true
     });
 
     if (!isCanvas2dContext(rawContext)) {
-        stage.clear();
         throw unsupportedError('2D canvas context unavailable');
     }
 
+    let drawn = 0;
     let lastHeight = 0;
     let lastWidth = 0;
 
     return Object.freeze({
         destroy: (): void => {
             canvas.resize(0, 0);
-            stage.clear();
+            canvas.unmount();
         },
+        drawnCount: (): number => drawn,
         kind: '2d',
         render: (frame: StreamVideoFrameLike): void => {
             if (frame.displayWidth <= 0 || frame.displayHeight <= 0) {
@@ -204,8 +225,9 @@ function create2dRenderer(
                 frame.displayWidth,
                 frame.displayHeight
             );
+            drawn += 1;
         },
-        webgpuAdapter
+        webgpuAdapter: null
     });
 }
 
@@ -213,15 +235,10 @@ function create2dRenderer(
  * Create a desynchronized WebGL2 fullscreen-triangle VideoFrame renderer that
  * reallocates its texture cleanly on coded-dimension switches and releases GPU
  * resources plus WEBGL_lose_context on destroy.
- * @param stage - Stage container port.
- * @param webgpuAdapter - Probed WebGPU adapter metadata.
+ * @param canvas - Mounted canvas.
  * @returns Frozen StreamFrameRenderer.
  */
-function createWebGl2Renderer(
-    stage: StreamStagePort,
-    webgpuAdapter: WebGpuAdapterInfo | null
-): StreamFrameRenderer {
-    const canvas = stage.mountCanvas();
+function createWebGl2Renderer(canvas: StreamCanvasHandle): StreamFrameRenderer {
     const rawGl = canvas.getContext('webgl2', {
         alpha: false,
         antialias: false,
@@ -233,7 +250,6 @@ function createWebGl2Renderer(
     });
 
     if (!isWebGl2Context(rawGl)) {
-        stage.clear();
         throw unsupportedError('WebGL2 context unavailable');
     }
 
@@ -243,11 +259,11 @@ function createWebGl2Renderer(
         program = createWebGl2Program(rawGl);
     } catch (error) {
         releaseWebGl2Context(rawGl);
-        stage.clear();
         throw error;
     }
 
     const vao = rawGl.createVertexArray();
+    let drawn = 0;
     let lastHeight = 0;
     let lastTexHeight = 0;
     let lastTexWidth = 0;
@@ -266,8 +282,9 @@ function createWebGl2Renderer(
             rawGl.deleteProgram(program);
             releaseWebGl2Context(rawGl);
             canvas.resize(0, 0);
-            stage.clear();
+            canvas.unmount();
         },
+        drawnCount: (): number => drawn,
         kind: 'webgl2',
         render: (frame: StreamVideoFrameLike): void => {
             if (frame.displayWidth <= 0 || frame.displayHeight <= 0) {
@@ -308,49 +325,44 @@ function createWebGl2Renderer(
                 frame
             );
             rawGl.drawArrays(rawGl.TRIANGLES, 0, 3);
+
+            // A lost context takes every call and draws nothing.
+            if (!rawGl.isContextLost()) {
+                drawn += 1;
+            }
         },
-        webgpuAdapter
+        webgpuAdapter: null
     });
 }
 
 /**
- * Create a WebGPU importExternalTexture VideoFrame renderer.
- * @param scope - Injected browser scope.
- * @param stage - Stage container port.
+ * Build the WebGPU renderer on a mounted canvas.
+ * @param gpu - The browser's WebGPU entry point.
+ * @param usage - Texture usage of the canvas.
+ * @param device - WebGPU device, owned by the renderer from here on.
+ * @param canvas - Mounted canvas.
+ * @param webgpuAdapter - WebGPU adapter metadata.
  * @returns Frozen StreamFrameRenderer.
  */
-async function createWebGpuRenderer(
-    scope: StreamScope,
-    stage: StreamStagePort
-): Promise<StreamFrameRenderer> {
-    if (!isGpuLike(scope.navigator.gpu)) {
-        throw unsupportedError('navigator.gpu unavailable');
-    }
-
-    const adapter = await scope.navigator.gpu.requestAdapter({
-        powerPreference: 'high-performance'
-    });
-
-    if (adapter === null) {
-        throw unsupportedError('WebGPU adapter unavailable');
-    }
-
-    const device = await adapter.requestDevice();
-    const canvas = stage.mountCanvas();
+function buildWebGpuRenderer(
+    gpu: StreamGpuLike,
+    usage: number,
+    device: StreamGpuDeviceLike,
+    canvas: StreamCanvasHandle,
+    webgpuAdapter: WebGpuAdapterInfo | null
+): StreamFrameRenderer {
     const rawContext = canvas.getContext('webgpu');
 
     if (!isWebGpuContext(rawContext)) {
-        device.destroy();
-        stage.clear();
         throw unsupportedError('WebGPU canvas context unavailable');
     }
 
-    const format = scope.navigator.gpu.getPreferredCanvasFormat();
+    const format = gpu.getPreferredCanvasFormat();
     const canvasConfig = {
         alphaMode: 'opaque',
         device,
         format,
-        usage: readRenderAttachmentUsage(scope.GPUTextureUsage)
+        usage
     };
 
     rawContext.configure(canvasConfig);
@@ -371,17 +383,25 @@ async function createWebGpuRenderer(
         magFilter: 'linear',
         minFilter: 'linear'
     });
-    const adapterInfo = readWebGpuAdapterInfo(adapter);
+    let drawn = 0;
+    let isLost = false;
     let lastHeight = 0;
     let lastWidth = 0;
+    const watchDevice = async (): Promise<void> => {
+        await device.lost;
+        isLost = true;
+    };
+
+    void watchDevice();
 
     return Object.freeze({
         destroy: (): void => {
             rawContext.unconfigure?.();
             device.destroy();
             canvas.resize(0, 0);
-            stage.clear();
+            canvas.unmount();
         },
+        drawnCount: (): number => drawn,
         kind: 'webgpu',
         render: (frame: StreamVideoFrameLike): void => {
             if (frame.displayWidth <= 0 || frame.displayHeight <= 0) {
@@ -423,9 +443,56 @@ async function createWebGpuRenderer(
             pass.draw(3);
             pass.end();
             device.queue.submit([encoder.finish()]);
+
+            // A lost device takes every call and draws nothing.
+            if (!isLost) {
+                drawn += 1;
+            }
         },
-        webgpuAdapter: adapterInfo
+        webgpuAdapter
     });
+}
+
+/**
+ * Create a WebGPU importExternalTexture VideoFrame renderer.
+ * @param scope - Injected browser scope.
+ * @param stage - Stage container port.
+ * @returns Frozen StreamFrameRenderer.
+ */
+async function createWebGpuRenderer(
+    scope: StreamScope,
+    stage: StreamStagePort
+): Promise<StreamFrameRenderer> {
+    const { gpu } = scope.navigator;
+
+    if (!isGpuLike(gpu)) {
+        throw unsupportedError('navigator.gpu unavailable');
+    }
+
+    const adapter = await gpu.requestAdapter({
+        powerPreference: 'high-performance'
+    });
+
+    if (adapter === null) {
+        throw unsupportedError('WebGPU adapter unavailable');
+    }
+
+    const device = await adapter.requestDevice();
+
+    try {
+        return onCanvas(stage, (canvas) =>
+            buildWebGpuRenderer(
+                gpu,
+                readRenderAttachmentUsage(scope.GPUTextureUsage),
+                device,
+                canvas,
+                readWebGpuAdapterInfo(adapter)
+            )
+        );
+    } catch (error) {
+        device.destroy();
+        throw error;
+    }
 }
 
 /**
@@ -442,19 +509,40 @@ async function closeMstgWriter(writer: StreamMstgWriterLike): Promise<void> {
 }
 
 /**
+ * Start MSTG video playback, surfacing non-AbortError rejections while the
+ * renderer is active so autoplay or playback failures end the stream cleanly.
+ * @param video - Mounted video element handle.
+ * @param isDestroyed - Whether the renderer has already been destroyed.
+ * @param onPlayError - Optional playback failure callback.
+ */
+async function startMstgPlayback(
+    video: StreamVideoHandle,
+    isDestroyed: () => boolean,
+    onPlayError?: (error: unknown) => void
+): Promise<void> {
+    try {
+        await video.play();
+    } catch (error) {
+        if (!isDestroyed()) {
+            onPlayError?.(error);
+        }
+    }
+}
+
+/**
  * Create a MediaStreamTrackGenerator renderer feeding a fullscreen video
  * element with bounded in-flight write backpressure, desiredSize gating and
  * playback quality telemetry so slow video sinks never exhaust hardware
  * VideoFrame surface pools.
  * @param scope - Injected browser scope.
  * @param stage - Stage container port.
- * @param webgpuAdapter - Probed WebGPU adapter metadata.
+ * @param onPlayError - Optional callback invoked if video.play() rejects.
  * @returns Frozen StreamFrameRenderer.
  */
 function createMstgRenderer(
     scope: StreamScope,
     stage: StreamStagePort,
-    webgpuAdapter: WebGpuAdapterInfo | null
+    onPlayError?: (error: unknown) => void
 ): StreamFrameRenderer {
     if (
         !isMstgCtor(scope.MediaStreamTrackGenerator) ||
@@ -468,18 +556,25 @@ function createMstgRenderer(
     const stream = new scope.MediaStream([generator]);
     const video = stage.mountVideo(true);
 
-    video.setSrcObject(stream);
-    void video.play();
-
     let destroyed = false;
     let dropped = 0;
+    let hasPicture = false;
     let inFlightWrites = 0;
+    let written = 0;
+
+    video.setSrcObject(stream);
+    void startMstgPlayback(video, () => destroyed, onPlayError);
+
+    video.onFirstPicture(() => {
+        hasPicture = true;
+    });
 
     const writeMstgFrame = async (
         clone: StreamVideoFrameLike
     ): Promise<void> => {
         try {
             await writer.write(clone);
+            written += 1;
         } catch {
             clone.close();
             dropped += 1;
@@ -499,7 +594,16 @@ function createMstgRenderer(
             generator.stop();
             video.pause();
             video.setSrcObject(null);
-            stage.clear();
+            video.unmount();
+        },
+        drawnCount: (): number => {
+            if (!hasPicture || written === 0) {
+                return 0;
+            }
+
+            const total = video.getPlaybackQuality()?.totalVideoFrames ?? 0;
+
+            return total > 0 ? total : written;
         },
         droppedCount: (): number => dropped,
         getPlaybackQuality: (): VideoPlaybackQualityLike | null =>
@@ -528,7 +632,7 @@ function createMstgRenderer(
             inFlightWrites += 1;
             void writeMstgFrame(clone);
         },
-        webgpuAdapter
+        webgpuAdapter: null
     });
 }
 
@@ -537,29 +641,29 @@ function createMstgRenderer(
  * order: MSTG zero-copy hardware overlay, WebGL2, then 2D canvas.
  * @param scope - Injected browser scope.
  * @param stage - Stage container port.
- * @param webgpuAdapter - Probed WebGPU adapter metadata.
+ * @param onPlayError - Optional callback invoked if MSTG video.play() rejects.
  * @returns Frozen StreamFrameRenderer.
  */
 function createAutoRenderer(
     scope: StreamScope,
     stage: StreamStagePort,
-    webgpuAdapter: WebGpuAdapterInfo | null
+    onPlayError?: (error: unknown) => void
 ): StreamFrameRenderer {
     if (
         isMstgCtor(scope.MediaStreamTrackGenerator) &&
         isMediaStreamCtor(scope.MediaStream)
     ) {
         try {
-            return createMstgRenderer(scope, stage, webgpuAdapter);
+            return createMstgRenderer(scope, stage, onPlayError);
         } catch {
             // Fall through to WebGL2 when video MSTG initialization fails.
         }
     }
 
     try {
-        return createWebGl2Renderer(stage, webgpuAdapter);
+        return onCanvas(stage, createWebGl2Renderer);
     } catch {
-        return create2dRenderer(stage, webgpuAdapter);
+        return onCanvas(stage, create2dRenderer);
     }
 }
 
@@ -570,30 +674,30 @@ function createAutoRenderer(
  * @param kind - Render request (auto, 2d, webgl2, webgpu or mstg).
  * @param scope - Injected browser scope.
  * @param stage - Stage container port.
- * @param webgpuAdapter - Probed WebGPU adapter metadata.
+ * @param onPlayError - Optional callback invoked if MSTG video.play() rejects.
  * @returns Frozen StreamFrameRenderer.
  */
 export async function createWebCodecsRenderer(
     kind: WebCodecsRenderRequest,
     scope: StreamScope,
     stage: StreamStagePort,
-    webgpuAdapter: WebGpuAdapterInfo | null
+    onPlayError?: (error: unknown) => void
 ): Promise<StreamFrameRenderer> {
     if (kind === 'auto') {
-        return createAutoRenderer(scope, stage, webgpuAdapter);
+        return createAutoRenderer(scope, stage, onPlayError);
     }
 
     if (kind === '2d') {
-        return create2dRenderer(stage, webgpuAdapter);
+        return onCanvas(stage, create2dRenderer);
     }
 
     if (kind === 'webgl2') {
-        return createWebGl2Renderer(stage, webgpuAdapter);
+        return onCanvas(stage, createWebGl2Renderer);
     }
 
     if (kind === 'webgpu') {
         return createWebGpuRenderer(scope, stage);
     }
 
-    return createMstgRenderer(scope, stage, webgpuAdapter);
+    return createMstgRenderer(scope, stage, onPlayError);
 }

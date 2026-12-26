@@ -37,12 +37,7 @@ describe('createReceiver probing', () => {
         expect(cast.sent.every((entry) => Object.isFrozen(entry.message))).toBe(
             true
         );
-        expect(screen.rows).toEqual([['screen', 'error: run-1']]);
-        expect(screen.statuses).toEqual([
-            'Starting',
-            'Probing this device',
-            'Starting'
-        ]);
+        expect(screen.statuses).toEqual(['']);
 
         cast.emitReady(1);
         cast.deliver({
@@ -51,14 +46,7 @@ describe('createReceiver probing', () => {
         });
 
         expect(calls).toBe(1);
-        expect(screen.clearCalls()).toBe(1);
-        expect(screen.rows).toEqual([['screen', 'error: run-1']]);
-        expect(screen.statuses).toEqual([
-            'Starting',
-            'Probing this device',
-            'Starting',
-            'Ready'
-        ]);
+        expect(screen.statuses).toEqual(['']);
         expect(cast.sent.slice(-1)[0]).toEqual({
             message: {
                 report: REPORT,
@@ -147,7 +135,9 @@ describe('createReceiver probing', () => {
         expect(cast.sent).toEqual([
             {
                 message: {
+                    display: { height: 1080, width: 1920 },
                     phase: 'probing',
+                    protocol: 1,
                     requestId: 'p0',
                     stream: null,
                     streamFailure: null,
@@ -169,7 +159,9 @@ describe('createReceiver probing', () => {
         expect(cast.sent).toEqual([
             {
                 message: {
+                    display: { height: 1080, width: 1920 },
                     phase: 'probing',
+                    protocol: 1,
                     requestId: 'p0',
                     stream: null,
                     streamFailure: null,
@@ -181,7 +173,9 @@ describe('createReceiver probing', () => {
             },
             {
                 message: {
+                    display: { height: 1080, width: 1920 },
                     phase: 'probing',
+                    protocol: 1,
                     requestId: 'p1',
                     stream: null,
                     streamFailure: null,
@@ -196,18 +190,16 @@ describe('createReceiver probing', () => {
         deferred.resolve(REPORT);
         await flush();
 
-        expect(screen.statuses).toEqual([
-            'Starting',
-            'Probing this device',
-            'Ready'
-        ]);
+        expect(screen.statuses).toEqual(['']);
 
         cast.deliver({
             data: { requestId: 'p2', type: 'PING' },
             senderId: 's1'
         });
         expect(cast.sent.slice(-1)[0]?.message).toEqual({
+            display: { height: 1080, width: 1920 },
             phase: 'ready',
+            protocol: 1,
             requestId: 'p2',
             stream: null,
             streamFailure: null,
@@ -240,11 +232,7 @@ describe('createReceiver probing', () => {
         });
         await flush();
 
-        expect(screen.statuses).toEqual([
-            'Starting',
-            'Probing this device',
-            'Starting'
-        ]);
+        expect(screen.statuses).toEqual(['']);
         cast.deliver({
             data: { requestId: 'p1', type: 'PING' },
             senderId: 's1'
@@ -257,14 +245,7 @@ describe('createReceiver probing', () => {
         });
         await flush();
 
-        expect(screen.statuses).toEqual([
-            'Starting',
-            'Probing this device',
-            'Starting',
-            'Ready',
-            'Probing this device',
-            'Ready'
-        ]);
+        expect(screen.statuses).toEqual(['']);
         cast.deliver({
             data: { requestId: 'p2', type: 'PING' },
             senderId: 's1'
@@ -284,7 +265,9 @@ describe('createReceiver probing', () => {
                 type: 'ERROR'
             },
             {
+                display: { height: 1080, width: 1920 },
                 phase: 'starting',
+                protocol: 1,
                 requestId: 'p1',
                 stream: null,
                 streamFailure: null,
@@ -298,7 +281,9 @@ describe('createReceiver probing', () => {
                 type: 'ERROR'
             },
             {
+                display: { height: 1080, width: 1920 },
                 phase: 'ready',
+                protocol: 1,
                 requestId: 'p2',
                 stream: null,
                 streamFailure: null,
@@ -307,11 +292,7 @@ describe('createReceiver probing', () => {
             },
             { report: REPORT, requestId: 'r3', type: 'CAPABILITIES' }
         ]);
-        expect(screen.clearCalls()).toBe(3);
-        expect(screen.statuses.slice(-2)).toEqual([
-            'Probing this device',
-            'Ready'
-        ]);
+        expect(screen.statuses).toEqual(['']);
 
         cast.deliver({
             data: { requestId: 'r4', type: 'PROBE' },
@@ -429,7 +410,7 @@ describe('createReceiver probing', () => {
         });
     });
 
-    test('cancels in-flight probe on STOP, SHUTDOWN or shutdown(), suppresses late rows and sends no post-shutdown messages', async () => {
+    test('cancels in-flight probe on STOP, SHUTDOWN or shutdown(), suppresses its late result and sends no post-shutdown messages', async () => {
         const deferredStop = createDeferredProbe();
         const stopCase = setup({ runProbe: deferredStop.runner });
 
@@ -455,7 +436,6 @@ describe('createReceiver probing', () => {
         deferredStop.resolve(REPORT);
         await flush();
 
-        expect(stopCase.screen.rows).toEqual([]);
         expect(stopCase.screen.statuses).toEqual(statusesBeforeStop);
         expect(stopCase.cast.sent).toEqual([]);
         expect(stopCase.cast.stopCalls()).toBe(1);
@@ -493,10 +473,8 @@ describe('createReceiver probing', () => {
         await flush();
 
         expect(syncStopProbeCalls).toBe(0);
-        expect(syncStopCase.screen.clearCalls()).toBe(0);
-        expect(syncStopCase.screen.statuses).toEqual(['Starting']);
+        expect(syncStopCase.screen.statuses).toEqual(['']);
         expect(syncStopCase.cast.sent).toEqual([]);
-        expect(syncStopCase.screen.rows).toEqual([]);
     });
 
     test('swallows sendCustomMessage throws on PING, invalid commands and PROBE without spurious errors', async () => {
@@ -540,5 +518,83 @@ describe('createReceiver probing', () => {
             requestId: 'pr2',
             type: 'CAPABILITIES'
         });
+    });
+
+    test('a stream cancels the probe, and the late result of that run never answers a later one', async () => {
+        const probe = createDeferredProbe();
+        const { cast, stream } = setup({ runProbe: probe.runner });
+        const start = {
+            data: {
+                mode: 'webrtc-media',
+                requestId: 'start',
+                type: 'STREAM_START'
+            },
+            senderId: 'pc'
+        };
+        const errorsTo = (senderId: string): readonly unknown[] =>
+            cast.sent
+                .filter((sent) => sent.senderId === senderId)
+                .map((sent) => sent.message);
+
+        cast.emitReady(2);
+        cast.deliver({
+            data: { requestId: 'a', type: 'PROBE' },
+            senderId: 'other'
+        });
+        await flush();
+
+        const failCancelledRun = probe.reject;
+
+        cast.deliver(start);
+        await flush();
+        expect(probe.signals[0]?.isCancelled()).toBe(true);
+        expect(stream.starts).toHaveLength(1);
+        expect(errorsTo('other')).toMatchObject([
+            { code: 'probe-failed', requestId: 'a', type: 'ERROR' }
+        ]);
+        expect(cast.broadcasts.slice(-1)[0]?.message).toMatchObject({
+            phase: 'streaming',
+            stream: { stage: 'starting' }
+        });
+
+        cast.deliver({
+            data: { reason: 'failed', type: 'STOP' },
+            senderId: 'pc'
+        });
+        cast.deliver({
+            data: { requestId: 'b', type: 'PROBE' },
+            senderId: 'other'
+        });
+        failCancelledRun(new Error('probe cancelled'));
+        await flush();
+        expect(errorsTo('other')).toHaveLength(1);
+        probe.resolve(REPORT);
+        await flush();
+        expect(errorsTo('other')[1]).toEqual({
+            report: REPORT,
+            requestId: 'b',
+            type: 'CAPABILITIES'
+        });
+    });
+
+    test('a start and a probe in one breath run only the stream', async () => {
+        const probe = createDeferredProbe();
+        const { cast } = setup({ runProbe: probe.runner });
+
+        cast.emitReady(1);
+        cast.deliver({
+            data: { requestId: 'a', type: 'PROBE' },
+            senderId: 'pc'
+        });
+        cast.deliver({
+            data: {
+                mode: 'webrtc-media',
+                requestId: 'start',
+                type: 'STREAM_START'
+            },
+            senderId: 'pc'
+        });
+        await flush();
+        expect(probe.signals).toEqual([]);
     });
 });

@@ -269,6 +269,27 @@ export function findCastOsCssViolations(css: string): readonly string[] {
 }
 
 /**
+ * Find colours written as literals in a stylesheet: hex, colour functions and
+ * named colours. `transparent`, `currentcolor` and the system keywords name no
+ * colour of their own.
+ * @param css - Stylesheet text.
+ * @returns Offending declarations, empty when every colour is a token.
+ */
+export function findColourLiterals(css: string): readonly string[] {
+    const literal =
+        /#[\da-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\(/iu;
+    const named =
+        /(?<![\w-])(?:aqua|black|blue|cyan|fuchsia|gold|gr[ae]y|green|lime|magenta|maroon|navy|olive|orange|pink|purple|red|silver|teal|violet|white|yellow)(?![\w-])/iu;
+
+    return [...stripCssComments(css).matchAll(/[\w-]+\s*:\s*[^;{}]+(?=[;}])/gu)]
+        .map((match) => match[0].trim())
+        .filter(
+            (declaration) =>
+                literal.test(declaration) || named.test(declaration)
+        );
+}
+
+/**
  * Tell whether a TypeScript statement is erased entirely at compile time.
  * @param statement - Top-level statement.
  * @returns True for interfaces, type aliases and type-only imports/exports.

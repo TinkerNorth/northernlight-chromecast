@@ -92,7 +92,7 @@ function createSystemCallbacks(rt: ReceiverRuntime): CastSystemCallbacks {
 }
 
 /**
- * Start the receiver once: show the version, subscribe to CAF system events
+ * Start the receiver once: subscribe to CAF system events
  * and the Dish Cast namespace, then start CAF. Any failure shuts the receiver
  * down, which releases the subscriptions, before rethrowing.
  * @param rt - Receiver runtime.
@@ -102,7 +102,6 @@ function startReceiver(rt: ReceiverRuntime): void {
         return;
     }
 
-    rt.renderer.setVersion(`Dish Cast receiver ${rt.version}`);
     rt.dispatch({ type: 'Started' });
 
     try {
@@ -129,7 +128,7 @@ function startReceiver(rt: ReceiverRuntime): void {
  * src/domain/receiverReducer.ts; this coordinator turns Cast messages, Cast
  * system events, timers and engine callbacks into events, publishes each new
  * state once and runs the effects the machine returns.
- * @param deps - Cast runtime, screen, probe runner, stream engine, timers and version.
+ * @param deps - Cast runtime, screen, probe runner, stream engine, timers, screen size, version and the TV's words.
  * @returns Frozen Receiver.
  */
 export function createReceiver(deps: ReceiverDependencies): Receiver {

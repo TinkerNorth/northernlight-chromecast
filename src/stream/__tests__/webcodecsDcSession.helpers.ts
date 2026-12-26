@@ -22,6 +22,7 @@ export function dcRequest(
         audio: false,
         audioRender: 'auto',
         dcAudio: false,
+        frameKeepalive: false,
         hintMs: null,
         mode: 'webcodecs-dc',
         onHealth: () => undefined,

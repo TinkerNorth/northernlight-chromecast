@@ -3,6 +3,7 @@ import type {
     SectionName,
     SectionOutcome
 } from '../../domain/report';
+import { chooseScreenWords } from '../../domain/words';
 import type { ProbeCancelSignal } from '../../probe/runProbe';
 import {
     createFakeCastRuntime,
@@ -117,6 +118,7 @@ export function setup(options: SetupOptions = {}): {
     const receiverTimers = options.timers ?? timers.port;
     const receiver = createReceiver({
         castRuntime: cast.port,
+        display: { height: 1080, width: 1920 },
         hud: createStreamHud({
             now: options.now ?? ((): number => nowMs),
             overlay: overlay.overlay,
@@ -127,7 +129,8 @@ export function setup(options: SetupOptions = {}): {
         runProbe,
         streamEngine: stream.port,
         timers: receiverTimers,
-        version: '0.1.0'
+        version: '0.1.0',
+        words: chooseScreenWords(['en'])
     });
 
     if (options.autoStart !== false) {

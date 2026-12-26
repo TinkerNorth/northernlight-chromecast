@@ -3,7 +3,6 @@ import type {
     StreamIceInput,
     StreamMetricsSnapshot,
     StreamOfferResult,
-    StreamStagePort,
     StreamStartRequest
 } from '../stream/types';
 
@@ -106,15 +105,13 @@ function requireLoaded(state: LazyEngineState): StreamEnginePort {
  * Create a StreamEnginePort that loads the real engine on the first
  * STREAM_START so Cast cold launch parses only the core receiver shell.
  * Before the engine loads, metrics report idle, session-scoped calls fail as
- * an inactive session and stop clears the stage; a start superseded by a
- * later start or stop while loading rejects with 'stream start superseded'.
+ * an inactive session and stop does nothing; a start superseded by a later
+ * start or stop while loading rejects with 'stream start superseded'.
  * @param load - Loader resolving the real engine (a dynamic import).
- * @param stage - Fullscreen stage container, cleared on stop before load.
  * @returns Frozen lazy StreamEnginePort.
  */
 export function createLazyStreamEngine(
-    load: StreamEngineLoader,
-    stage: StreamStagePort
+    load: StreamEngineLoader
 ): StreamEnginePort {
     const state: LazyEngineState = {
         loaded: null,
@@ -152,12 +149,7 @@ export function createLazyStreamEngine(
         },
         stop: (): void => {
             state.startToken += 1;
-
-            if (state.loaded !== null) {
-                state.loaded.stop();
-            } else {
-                stage.clear();
-            }
+            state.loaded?.stop();
         }
     });
 }

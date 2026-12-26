@@ -5,24 +5,14 @@ import type {
     WebCodecsAudioRenderMode
 } from '../domain/protocol';
 import {
-    createAudioPipelineCore,
+    createAudioPipelineRuntime,
     destroyAudioPipeline,
-    handleDecodedAudio,
     pushAudioPacket,
-    recordAudioDecoderError,
-    type AudioPipelineCore,
     type AudioPipelineRuntime
 } from './audioDecodePipeline';
 import { createAudioSink } from './audioSinks';
 import { isAudioDecoderStatic, isEncodedAudioChunkCtor } from './guards';
-import type {
-    StreamAudioDataLike,
-    StreamAudioDecoderLike,
-    StreamAudioDecoderStatic,
-    StreamAudioSink,
-    StreamScope,
-    StreamStagePort
-} from './types';
+import type { StreamAudioSink, StreamScope, StreamStagePort } from './types';
 
 export type { StreamAudioSink };
 
@@ -42,32 +32,6 @@ export interface WebCodecsAudioPipeline {
     readonly destroy: () => void;
     readonly getMetrics: () => WebCodecsAudioMetrics;
     readonly pushPacket: (packet: DhwaPacket, arrivalMs: number) => void;
-}
-
-/**
- * Construct the AudioDecoder wired to the pipeline core, destroying the sink
- * when construction fails so no output device or audio element leaks.
- * @param decoderCtor - AudioDecoder constructor.
- * @param core - Audio pipeline core owning the sink.
- * @returns Constructed AudioDecoder.
- */
-function constructAudioDecoder(
-    decoderCtor: StreamAudioDecoderStatic,
-    core: AudioPipelineCore
-): StreamAudioDecoderLike {
-    try {
-        return new decoderCtor({
-            error: (error: unknown): void => {
-                recordAudioDecoderError(core, error);
-            },
-            output: (audioData: StreamAudioDataLike): void => {
-                handleDecodedAudio(core, audioData);
-            }
-        });
-    } catch (error) {
-        core.sink.destroy();
-        throw error;
-    }
 }
 
 /**
@@ -114,15 +78,14 @@ export function createWebCodecsAudioPipeline(
         throw new Error('AudioDecoder is not supported on this device');
     }
 
-    const decoderCtor = scope.AudioDecoder;
     const sink = createAudioSink(requestedRender, scope, stage);
-    const core = createAudioPipelineCore(scope, sink, clockSync);
-    const rt: AudioPipelineRuntime = {
-        ...core,
-        chunkCtor: scope.EncodedAudioChunk,
-        decoder: constructAudioDecoder(decoderCtor, core),
-        decoderCtor
-    };
+    const rt = createAudioPipelineRuntime(
+        scope,
+        sink,
+        clockSync,
+        scope.AudioDecoder,
+        scope.EncodedAudioChunk
+    );
 
     return Object.freeze({
         destroy: (): void => {

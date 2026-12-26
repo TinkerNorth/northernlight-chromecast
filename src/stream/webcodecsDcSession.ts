@@ -3,13 +3,12 @@ import {
     isWebCodecsRenderRequest,
     type WebCodecsRenderRequest
 } from '../domain/protocol';
-import { describeError } from '../domain/report';
+import { describeError, isNotSupportedError } from '../domain/report';
 import { createWebCodecsAudioPipeline } from './audioRenderers';
 import {
     isEncodedVideoChunkCtor,
     isPeerConnectionCtor,
     isVideoDecoderStatic,
-    probeWebGpuAdapter,
     unsupportedError
 } from './guards';
 import {
@@ -19,13 +18,18 @@ import {
     type PeerIceControl
 } from './peerControl';
 import { createWebCodecsRenderer } from './renderers';
+import { createSessionHealth } from './sessionHealth';
 import {
     closeDecoderSafely,
     type DcAudio,
     type DcContext,
     type DcDeps
 } from './webcodecsDcContext';
-import { openDcChannels, sweepExpiredFrames } from './webcodecsDcChannels';
+import {
+    openDcChannels,
+    startLinkCheck,
+    sweepVideo
+} from './webcodecsDcChannels';
 import { createDcContext } from './webcodecsDcDecoder';
 import { readDcMetricsSnapshot } from './webcodecsDcMetrics';
 import {
@@ -203,9 +207,10 @@ function wireDcSession(
     openDcChannels(ctx, pc);
     ctx.intervals.push(
         ctx.scope.setInterval(() => {
-            sweepExpiredFrames(ctx);
+            sweepVideo(ctx);
         }, REASSEMBLER_SWEEP_INTERVAL_MS)
     );
+    startLinkCheck(ctx);
     ctx.rafTracker.start(() => {
         presentOnAnimationFrame(ctx);
     });
@@ -263,21 +268,24 @@ export async function startWebCodecsDcSession(
     request: StreamStartRequest
 ): Promise<StartedStreamSession> {
     const ctors = requireDcCtors(scope, request);
-    const probedAdapter =
-        ctors.renderRequest === 'webgpu'
-            ? null
-            : await probeWebGpuAdapter(scope);
+    let stopped = false;
+    const health = createSessionHealth(request.onHealth, () => stopped);
     const renderer = await createWebCodecsRenderer(
         ctors.renderRequest,
         scope,
         stage,
-        probedAdapter
+        (error): void => {
+            health.reportFailed(
+                isNotSupportedError(error) ? 'unsupported' : 'start-failed'
+            );
+        }
     );
     const clockSync = createClockSync(CLOCK_SYNC_WINDOW);
     const deps: DcDeps = {
         audio: startDcAudio(scope, stage, request, clockSync),
         clockSync,
         EncodedVideoChunkCtor: ctors.EncodedVideoChunkCtor,
+        health,
         renderer,
         request,
         scope,
@@ -296,6 +304,7 @@ export async function startWebCodecsDcSession(
         }
     );
     const stop = (): void => {
+        stopped = true;
         stopDcSession(ctx, pc);
     };
     const peerControl = runOrRelease(() => wireDcSession(ctx, pc), stop);

@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import type { CapabilityReport } from '../../domain/report';
 import type { EncodedReport } from '../../domain/reportTarget';
-import { createFakeRenderer } from '../../test/fakes';
+import { createFakeProbeRenderer } from '../../test/fakes';
 import { runProbePage } from '../probePage';
 
 const REPORT: CapabilityReport = {
@@ -42,11 +42,11 @@ async function run(
 ): Promise<{
     readonly encodedReports: CapabilityReport[];
     readonly navigations: string[];
-    readonly screen: ReturnType<typeof createFakeRenderer>;
+    readonly screen: ReturnType<typeof createFakeProbeRenderer>;
 }> {
     const encodedReports: CapabilityReport[] = [];
     const navigations: string[] = [];
-    const screen = createFakeRenderer();
+    const screen = createFakeProbeRenderer();
     const encode =
         options.encode ??
         (async (): Promise<EncodedReport> =>

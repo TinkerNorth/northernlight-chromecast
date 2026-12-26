@@ -1,15 +1,22 @@
-import type {
-    OutgoingMessage,
-    ReceiverPhase,
-    StreamFailure,
-    StreamFailureReason,
-    StreamStatus
+import {
+    PROTOCOL_VERSION,
+    type DisplaySize,
+    type OutgoingMessage,
+    type ReceiverPhase,
+    type StreamFailure,
+    type StreamFailureReason,
+    type StreamStage,
+    type StreamStatus
 } from './protocol';
-import type { ProbeRow, ReceiverState } from './receiverState';
+import {
+    INITIAL_RECEIVER_STATE,
+    withState,
+    type ReceiverState
+} from './receiverState';
+import type { ScreenWords } from './words';
 
 export interface ScreenView {
     readonly hidden: boolean;
-    readonly rows: readonly ProbeRow[];
     readonly status: string;
 }
 
@@ -19,85 +26,122 @@ export interface StatusSnapshot {
     readonly streamFailure: StreamFailure | null;
 }
 
-export const STALLED_STATUS = 'Connection lost, waiting for the stream';
-
-const FAILURE_STATUS: Readonly<Record<StreamFailureReason, string>> =
-    Object.freeze({
-        'connection-failed': 'Stream ended: the connection was lost',
-        'decoder-failed': 'Stream ended: this device could not decode it',
-        'stall-timeout': 'Stream ended: the connection was lost',
-        'start-failed': 'Stream could not start',
-        'start-timeout': 'Stream could not start: no video arrived',
-        unsupported: 'Stream could not start'
-    });
-
-/**
- * Describe a stream failure for the screen, naming the engine's reason when
- * it gave one.
- * @param failure - The last stream failure.
- * @returns One status line.
- */
-function failureStatus(failure: StreamFailure): string {
-    const base = FAILURE_STATUS[failure.reason];
-
-    return failure.message === null ? base : `${base}: ${failure.message}`;
+/** What a STATUS says about the receiver itself, fixed from start to stop. */
+export interface ReceiverIdentity {
+    readonly display: DisplaySize | null;
+    readonly version: string;
 }
 
 /**
- * Derive the status line: a running probe wins, then the stream stage, then
- * the last stream failure, then the idle state.
- * @param state - Receiver state.
+ * Say why the last stream ended, in the TV's words. The detailed reason goes
+ * to the senders in STATUS.
+ * @param reason - Machine-readable failure reason.
+ * @param words - The TV's words.
  * @returns One status line.
  */
-export function deriveStatusText(state: ReceiverState): string {
-    if (state.probe === 'running') {
-        return 'Probing this device';
+function failureLine(reason: StreamFailureReason, words: ScreenWords): string {
+    switch (reason) {
+        case 'connection-failed':
+        case 'stall-timeout':
+            return words.lost;
+        case 'decoder-failed':
+        case 'sender-failed':
+        case 'start-failed':
+        case 'start-timeout':
+        case 'unsupported':
+            return words.unshown;
     }
+}
 
+/**
+ * Say which stage a stream without a picture is in, in the TV's words.
+ * @param stage - Stream stage.
+ * @param words - The TV's words.
+ * @returns One status line, empty while the picture shows.
+ */
+function stageLine(stage: StreamStage, words: ScreenWords): string {
+    switch (stage) {
+        case 'live':
+            return '';
+        case 'stalled':
+            return words.lost;
+        case 'starting':
+            return words.starting;
+    }
+}
+
+/**
+ * Derive the one line on the TV, which is also the Cast application state:
+ * the stream's stage, or why the last stream ended.
+ * @param state - Receiver state.
+ * @param words - The TV's words.
+ * @returns One status line, empty when there is nothing to say.
+ */
+export function deriveStatusText(
+    state: ReceiverState,
+    words: ScreenWords
+): string {
     if (state.session !== null) {
-        if (state.session.stage === 'stalled') {
-            return STALLED_STATUS;
-        }
-
-        return state.session.stage === 'live' ? 'Streaming' : 'Starting stream';
+        return stageLine(state.session.stage, words);
     }
 
-    if (state.streamFailure !== null) {
-        return failureStatus(state.streamFailure);
-    }
-
-    return state.lifecycle === 'ready' ? 'Ready' : 'Starting';
+    return state.streamFailure === null
+        ? ''
+        : failureLine(state.streamFailure.reason, words);
 }
 
 /**
- * Derive what the idle screen shows. It is hidden only while a stream is
- * live: a starting or stalled stream keeps its status line on screen.
+ * Derive what the TV shows when it is not the picture, which hides it only
+ * while a stream is live: the glyph and the status line.
  * @param state - Receiver state.
+ * @param words - The TV's words.
  * @returns Frozen screen view.
  */
-export function deriveScreenView(state: ReceiverState): ScreenView {
+export function deriveScreenView(
+    state: ReceiverState,
+    words: ScreenWords
+): ScreenView {
     return Object.freeze({
         hidden: state.session?.stage === 'live',
-        rows: state.probeRows,
-        status: deriveStatusText(state)
+        status: deriveStatusText(state, words)
     });
 }
 
 /**
- * Derive the status senders are told: a requested or running probe wins, then
- * an active stream session, then the idle phase.
+ * Derive what the TV shows when the receiver could not even start.
+ * @param words - The TV's words.
+ * @returns Frozen screen view.
+ */
+export function deriveBootFailureView(words: ScreenWords): ScreenView {
+    return deriveScreenView(
+        withState(INITIAL_RECEIVER_STATE, {
+            streamFailure: {
+                message: null,
+                reason: 'start-failed',
+                sessionId: ''
+            }
+        }),
+        words
+    );
+}
+
+/**
+ * Derive the status senders are told: an active stream session wins, then a
+ * probe, then the idle phase.
  * @param state - Receiver state.
  * @returns Frozen status snapshot.
  */
 export function deriveStatus(state: ReceiverState): StatusSnapshot {
     const { session } = state;
     let phase: ReceiverPhase =
-        state.lifecycle === 'ready' ? 'ready' : 'starting';
+        state.lifecycle === 'created' || state.lifecycle === 'starting'
+            ? 'starting'
+            : 'ready';
 
-    if (state.probe !== 'idle') {
-        phase = 'probing';
-    } else if (session !== null) {
+    if (session !== null) {
         phase = 'streaming';
+    } else if (state.probe !== 'idle') {
+        phase = 'probing';
     }
 
     return Object.freeze({
@@ -136,21 +180,23 @@ export function sameStatus(
 /**
  * Build a STATUS message from a snapshot.
  * @param status - Status snapshot.
- * @param version - Receiver version.
+ * @param identity - Screen size and receiver version.
  * @param requestId - Correlation id of the request, or null for a broadcast.
  * @returns STATUS message.
  */
 export function buildStatusMessage(
     status: StatusSnapshot,
-    version: string,
+    identity: ReceiverIdentity,
     requestId: string | null
 ): OutgoingMessage {
     return {
+        display: identity.display,
         phase: status.phase,
+        protocol: PROTOCOL_VERSION,
         requestId,
         stream: status.stream,
         streamFailure: status.streamFailure,
         type: 'STATUS',
-        version
+        version: identity.version
     };
 }

@@ -20,7 +20,7 @@ describe('requireStreamStage and createDomStreamStage', () => {
         expect(requireStreamStage(document)).toBe(stageEl);
     });
 
-    test('mounts canvas and clears stage cleanly', () => {
+    test('mounts a canvas and hides once it is unmounted', () => {
         const stageEl = document.createElement('div');
 
         stageEl.id = 'streamStage';
@@ -42,9 +42,30 @@ describe('requireStreamStage and createDomStreamStage', () => {
         expect(canvas.getHeight()).toBe(1080);
         expect(canvas.getContext('2d')).toBeNull();
 
-        stage.clear();
+        canvas.unmount();
         expect(stageEl.hidden).toBe(true);
         expect(stageEl.children).toHaveLength(0);
+    });
+
+    test('never takes down an element through the handle of another', () => {
+        const stageEl = document.createElement('div');
+
+        stageEl.hidden = true;
+        document.body.append(stageEl);
+
+        const stage = createDomStreamStage(document, stageEl);
+        const older = stage.mountVideo(false);
+        const newer = stage.mountCanvas();
+
+        older.unmount();
+        older.unmount();
+        expect([...stageEl.children].map(({ tagName }) => tagName)).toEqual([
+            'CANVAS'
+        ]);
+        expect(stageEl.hidden).toBe(false);
+        newer.unmount();
+        expect(stageEl.childElementCount).toBe(0);
+        expect(stageEl.hidden).toBe(true);
     });
 
     test('mounts video and feature-detects rVFC, playback quality and play rejections', async () => {
@@ -66,10 +87,26 @@ describe('requireStreamStage and createDomStreamStage', () => {
         }).not.toThrow();
         expect(videoHandle.getPlaybackQuality()).toBeNull();
 
+        const firstPicture = vi.fn<() => void>();
+
+        videoHandle.onFirstPicture(firstPicture);
+        expect(firstPicture).not.toHaveBeenCalled();
+        videoEl?.dispatchEvent(new Event('loadeddata'));
+        videoEl?.dispatchEvent(new Event('loadeddata'));
+        expect(firstPicture).toHaveBeenCalledTimes(1);
+
         const pauseSpy = vi.fn<() => void>();
+        const abortErr = Object.assign(new Error('load aborted'), {
+            name: 'AbortError'
+        });
+        const autoplayErr = Object.assign(new Error('autoplay blocked'), {
+            name: 'NotAllowedError'
+        });
         const playSpy = vi
             .fn<() => Promise<void>>()
-            .mockRejectedValueOnce(new Error('autoplay blocked'))
+            .mockRejectedValueOnce(abortErr)
+            .mockRejectedValueOnce(autoplayErr)
+            .mockRejectedValueOnce(null)
             .mockResolvedValueOnce(undefined);
 
         if (videoEl !== null) {
@@ -78,6 +115,8 @@ describe('requireStreamStage and createDomStreamStage', () => {
         }
 
         await expect(videoHandle.play()).resolves.toBeUndefined();
+        await expect(videoHandle.play()).rejects.toThrow('autoplay blocked');
+        await expect(videoHandle.play()).rejects.toBeNull();
         await expect(videoHandle.play()).resolves.toBeUndefined();
         videoHandle.pause();
         videoHandle.setSrcObject(null);
@@ -120,7 +159,7 @@ describe('requireStreamStage and createDomStreamStage', () => {
         });
     });
 
-    test('mounts hidden audio alongside an existing canvas, swallows play rejections, unmounts and clears cleanly', async () => {
+    test('mounts hidden audio alongside an existing canvas, swallows play rejections, and unmounts alone', async () => {
         const stageEl = document.createElement('div');
 
         stageEl.id = 'streamStage';
@@ -129,8 +168,7 @@ describe('requireStreamStage and createDomStreamStage', () => {
 
         const stage = createDomStreamStage(document, stageEl);
 
-        stage.mountCanvas();
-
+        const canvas = stage.mountCanvas();
         const audioHandle = stage.mountAudio();
         const audioEl = stageEl.children[1];
 
@@ -163,9 +201,8 @@ describe('requireStreamStage and createDomStreamStage', () => {
         expect(stageEl.children).toHaveLength(1);
         expect(stageEl.children[0]?.tagName).toBe('CANVAS');
 
-        stage.mountAudio();
-        expect(stageEl.children).toHaveLength(2);
-        stage.clear();
+        expect(stageEl.hidden).toBe(false);
+        canvas.unmount();
         expect(stageEl.children).toHaveLength(0);
         expect(stageEl.hidden).toBe(true);
     });

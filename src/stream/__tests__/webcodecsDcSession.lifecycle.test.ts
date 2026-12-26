@@ -2,7 +2,8 @@ import { describe, expect, test } from 'vitest';
 import { DHWC_CODEC_ID, DHWC_FLAG, encodeDhwcChunk } from '../../domain/dhwc';
 import {
     createFakeStage,
-    createFakeStreamEnv
+    createFakeStreamEnv,
+    createFakeWebGl2
 } from '../../test/fakeStreamScope';
 import { startWebCodecsDcSession } from '../webcodecsDcSession';
 import {
@@ -19,6 +20,7 @@ describe('startWebCodecsDcSession', () => {
             audio: false,
             audioRender: 'auto' as const,
             dcAudio: false,
+            frameKeepalive: false,
             hintMs: null,
             mode: 'webcodecs-dc' as const,
             onHealth: (): void => undefined,
@@ -87,7 +89,7 @@ describe('startWebCodecsDcSession', () => {
                 dcRequest({ audio: true, audioRender: 'webaudio' })
             )
         ).rejects.toThrow('VideoDecoder construction failed');
-        expect(decoderStage.clearCalls()).toBe(1);
+        expect(decoderStage.surfaceUnmounts()).toBe(1);
         expect(decoderEnv.audioContexts[0]?.closeCalls()).toBe(1);
 
         const pcEnv = createFakeStreamEnv();
@@ -101,7 +103,7 @@ describe('startWebCodecsDcSession', () => {
             )
         ).rejects.toThrow('RTCPeerConnection construction failed');
         expect(pcEnv.decoders[0]?.closedCount()).toBe(1);
-        expect(pcStage.clearCalls()).toBe(1);
+        expect(pcStage.surfaceUnmounts()).toBe(1);
 
         const dcEnv = createFakeStreamEnv({
             pcOptions: {
@@ -115,7 +117,7 @@ describe('startWebCodecsDcSession', () => {
         ).rejects.toThrow('too many channels');
         expect(dcEnv.pcs[0]?.closed()).toBe(true);
         expect(dcEnv.decoders[0]?.closedCount()).toBe(1);
-        expect(dcStage.clearCalls()).toBe(1);
+        expect(dcStage.surfaceUnmounts()).toBe(1);
     });
     test('handles offer failure, unsupported decoder configs and stop during async configure', async () => {
         const offerFailEnv = createFakeStreamEnv({
@@ -128,6 +130,7 @@ describe('startWebCodecsDcSession', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webcodecs-dc',
                 onHealth: () => undefined,
@@ -159,6 +162,7 @@ describe('startWebCodecsDcSession', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webcodecs-dc',
                 onHealth: () => undefined,
@@ -203,6 +207,7 @@ describe('startWebCodecsDcSession', () => {
                 audio: false,
                 audioRender: 'auto',
                 dcAudio: false,
+                frameKeepalive: false,
                 hintMs: null,
                 mode: 'webcodecs-dc',
                 onHealth: () => undefined,
@@ -239,5 +244,139 @@ describe('startWebCodecsDcSession', () => {
         });
         unsupportedEnv.decoders[0]?.setState('closed');
         unsup.session.stop();
+    });
+
+    test.each(['auto', 'mstg', 'webgl2', '2d'] as const)(
+        'does not call or await navigator.gpu.requestAdapter on STREAM_START when render is %s',
+        async (render) => {
+            let adapterCalls = 0;
+            const glBundle = createFakeWebGl2();
+            const env = createFakeStreamEnv({
+                gpu: {
+                    getPreferredCanvasFormat: () => 'bgra8unorm',
+                    requestAdapter: async (): Promise<never> => {
+                        adapterCalls += 1;
+
+                        return new Promise<never>(() => {
+                            // Intentionally pending to catch any blocking await.
+                        });
+                    }
+                }
+            });
+            const stage = createFakeStage({
+                canvasContext: (id) => {
+                    if (id === 'webgl2') {
+                        return glBundle.gl;
+                    }
+
+                    return id === '2d'
+                        ? { drawImage: (): void => undefined }
+                        : null;
+                }
+            });
+            const waitTick = async (): Promise<'stalled'> => {
+                await flush();
+
+                return 'stalled';
+            };
+            const result = await Promise.race([
+                startWebCodecsDcSession(
+                    env.scope,
+                    stage.port,
+                    dcRequest({ render })
+                ),
+                waitTick()
+            ]);
+
+            expect(adapterCalls).toBe(0);
+            expect(result).not.toBe('stalled');
+
+            if (result !== 'stalled') {
+                expect(result.offer.sdp.length).toBeGreaterThan(0);
+                expect(
+                    (await result.session.getMetrics()).metrics
+                ).toMatchObject({ webgpuAdapter: null });
+                result.session.stop();
+            }
+        }
+    );
+
+    test('reports start-failed or unsupported immediately when mstg video.play() rejects, and ignores rejections after stop', async () => {
+        const autoplayReports: string[] = [];
+        const autoplayEnv = createFakeStreamEnv();
+        const autoplayStage = createFakeStage({
+            play: async () =>
+                Promise.reject(
+                    Object.assign(new Error('autoplay blocked'), {
+                        name: 'NotAllowedError'
+                    })
+                )
+        });
+        const autoplaySession = await startWebCodecsDcSession(
+            autoplayEnv.scope,
+            autoplayStage.port,
+            dcRequest({
+                onHealth: (health) => {
+                    autoplayReports.push(health);
+                },
+                render: 'mstg'
+            })
+        );
+
+        await flush();
+        expect(autoplayReports).toEqual(['start-failed']);
+        autoplaySession.session.stop();
+
+        const unsupReports: string[] = [];
+        const unsupEnv = createFakeStreamEnv();
+        const unsupStage = createFakeStage({
+            play: async () =>
+                Promise.reject(
+                    Object.assign(new Error('video unsupported'), {
+                        name: 'NotSupportedError'
+                    })
+                )
+        });
+        const unsupSession = await startWebCodecsDcSession(
+            unsupEnv.scope,
+            unsupStage.port,
+            dcRequest({
+                onHealth: (health) => {
+                    unsupReports.push(health);
+                },
+                render: 'mstg'
+            })
+        );
+
+        await flush();
+        expect(unsupReports).toEqual(['unsupported']);
+        unsupSession.session.stop();
+
+        const rejectHolder: { reject: ((reason: unknown) => void) | null } = {
+            reject: null
+        };
+        const stoppedReports: string[] = [];
+        const stoppedEnv = createFakeStreamEnv();
+        const stoppedStage = createFakeStage({
+            play: async () =>
+                new Promise<void>((_resolve, reject) => {
+                    rejectHolder.reject = reject;
+                })
+        });
+        const stoppedSession = await startWebCodecsDcSession(
+            stoppedEnv.scope,
+            stoppedStage.port,
+            dcRequest({
+                onHealth: (health) => {
+                    stoppedReports.push(health);
+                },
+                render: 'mstg'
+            })
+        );
+
+        stoppedSession.session.stop();
+        rejectHolder.reject?.(new Error('late reject after stop'));
+        await flush();
+        expect(stoppedReports).toEqual([]);
     });
 });
