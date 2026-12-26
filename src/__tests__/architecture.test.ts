@@ -519,13 +519,12 @@ describe('CI workflow contracts', () => {
             expect(local, `ci-local.sh runs ${gate}`).toContain(gate);
         }
 
-        expect(ci).toContain('npm run check');
-        expect(ci).toContain('npm run test:e2e');
         expect(ci).toContain(
             '--require-hashes -r scripts/requirements-lint.txt'
         );
 
         for (const script of [
+            'format:check',
             'lint:code',
             'lint:ts',
             'lint:css',
@@ -533,7 +532,12 @@ describe('CI workflow contracts', () => {
             'build',
             'test:e2e'
         ]) {
-            expect(local).toContain(`npm run ${script}`);
+            expect(ci, `ci.yml runs npm run ${script}`).toContain(
+                `npm run ${script}`
+            );
+            expect(local, `ci-local.sh runs npm run ${script}`).toContain(
+                `npm run ${script}`
+            );
         }
     });
 
